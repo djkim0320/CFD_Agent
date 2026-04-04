@@ -1,0 +1,38 @@
+{
+  "geometry": {
+    "name": "naca2412",
+    "chord_m": 1.0,
+    "max_thickness_ratio": 0.12,
+    "max_camber_ratio": 0.02
+  },
+  "operating_point": {
+    "aoa_deg": 0.0,
+    "mach": 0.12,
+    "reynolds": 1200000.0,
+    "ncrit": 9.0,
+    "transition_model": "e_n"
+  },
+  "aoa_sweep": {
+    "start_deg": -6.0,
+    "stop_deg": 14.0,
+    "step_deg": 1.0
+  },
+  "lf_solver": {
+    "fidelity": "low",
+    "adapter_name": "mock-lf",
+    "version": "synthetic-v1"
+  },
+  "hf_solver": {
+    "fidelity": "high",
+    "adapter_name": "mock-hf",
+    "version": "synthetic-v1"
+  },
+  "anchor_policy": {
+    "design_aoa_deg": 4.0,
+    "initial_anchor_count": 9,
+    "max_hf_points": 12
+  },
+  "verification_policy": {
+    "max_iterations": 3
+  }
+}
