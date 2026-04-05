@@ -1,5 +1,11 @@
-"""Domain models and enums for the scaffold."""
+"""Domain models and enums for the scaffold.
 
+Core public schemas remain in ``cfd_agent.domain.models``. Shared nested solver
+config aliases live in ``cfd_agent.domain.config_types`` and are re-exported
+here to keep existing import patterns straightforward.
+"""
+
+from cfd_agent.domain.config_types import SolverSettingValue, SolverSettings
 from cfd_agent.domain.models import (
     AerodynamicCoefficientUncertainty,
     AerodynamicCoefficients,
@@ -76,6 +82,8 @@ __all__ = [
     "PolarPoint",
     "PhysicalSanityThresholds",
     "SampleSource",
+    "SolverSettingValue",
+    "SolverSettings",
     "SolverRunMetadata",
     "SolverRunStatus",
     "SolverSpec",

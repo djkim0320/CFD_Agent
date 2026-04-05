@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 
 from cfd_agent.domain import (
+    AerodynamicCoefficients,
     AirfoilGeometryParameters,
     AnalysisRequest,
     AnchorPolicy,
@@ -13,6 +14,12 @@ from cfd_agent.domain import (
     AoASweepRequest,
     Fidelity,
     FlightCondition,
+    HFAnchorRequest,
+    HFAnchorResult,
+    PolarCurve,
+    PolarPoint,
+    SampleSource,
+    SolverRunMetadata,
     SolverRunStatus,
     SolverSpec,
     VerificationPolicy,
@@ -67,12 +74,13 @@ def make_state(request: AnalysisRequest) -> ExperimentState:
 
 
 class FailOnceThenSucceedBackend(HighFidelityExecutionBackend):
-    """Test backend that fails once before delegating to the local backend."""
+    """Test backend that fails a fixed number of times before succeeding."""
 
-    name = "fail-once"
+    name = "fail-n-times"
 
-    def __init__(self) -> None:
+    def __init__(self, failures_before_success: int = 1) -> None:
         self.calls = 0
+        self._failures_before_success = failures_before_success
         self._delegate = LocalHighFidelityExecutionBackend(MockHighFidelitySolver())
 
     def execute(
@@ -82,7 +90,7 @@ class FailOnceThenSucceedBackend(HighFidelityExecutionBackend):
         anchor_requests,
     ) -> SolverAdapterResult:
         self.calls += 1
-        if self.calls == 1:
+        if self.calls <= self._failures_before_success:
             raise RuntimeError("transient hf backend error")
         return self._delegate.execute(analysis_id, request, anchor_requests)
 
@@ -100,6 +108,165 @@ class AlwaysFailBackend(HighFidelityExecutionBackend):
     ) -> SolverAdapterResult:
         del analysis_id, request, anchor_requests
         raise RuntimeError("persistent hf backend error")
+
+
+def make_anchor_requests(request: AnalysisRequest) -> list[HFAnchorRequest]:
+    """Create a small deterministic anchor batch for retry tests."""
+    return [
+        HFAnchorRequest(
+            analysis_id="analysis-test",
+            condition=request.operating_point.model_copy(update={"aoa_deg": aoa_deg}),
+            iteration_index=0,
+            selection_reason="test",
+        )
+        for aoa_deg in (0.0, 8.0)
+    ]
+
+
+def make_partial_result(
+    *,
+    analysis_id: str,
+    request: AnalysisRequest,
+    anchor_requests: list[HFAnchorRequest],
+    succeeded_anchor_indices: list[int],
+    failed_anchor_indices: list[int],
+    error_message: str,
+) -> SolverAdapterResult:
+    """Build a mixed-status solver result with explicit per-anchor run records."""
+    anchor_results: list[HFAnchorResult] = []
+    solver_runs: list[SolverRunMetadata] = []
+    points: list[PolarPoint] = []
+
+    for index in succeeded_anchor_indices:
+        anchor_request = anchor_requests[index]
+        run_metadata = SolverRunMetadata(
+            run_id=f"{analysis_id}-hf-success-{index}",
+            analysis_id=analysis_id,
+            solver_name=request.hf_solver.adapter_name,
+            solver_version=request.hf_solver.version,
+            fidelity=Fidelity.HIGH,
+            status=SolverRunStatus.SUCCEEDED,
+            condition=anchor_request.condition,
+            iteration_index=anchor_request.iteration_index,
+            wall_time_seconds=0.2,
+            settings_snapshot=request.hf_solver.settings,
+        )
+        polar_point = PolarPoint(
+            condition=anchor_request.condition,
+            coefficients=AerodynamicCoefficients(
+                cl=0.2 + 0.05 * index,
+                cd=0.01 + 0.001 * index,
+                cm=-0.03 - 0.002 * index,
+            ),
+            source=SampleSource.HIGH_FIDELITY,
+            run_id=run_metadata.run_id,
+        )
+        anchor_results.append(
+            HFAnchorResult(
+                anchor_request=anchor_request,
+                run_metadata=run_metadata,
+                polar_point=polar_point,
+            )
+        )
+        solver_runs.append(run_metadata)
+        points.append(polar_point)
+
+    for index in failed_anchor_indices:
+        anchor_request = anchor_requests[index]
+        solver_runs.append(
+            SolverRunMetadata(
+                run_id=f"{analysis_id}-hf-fail-{index}",
+                analysis_id=analysis_id,
+                solver_name=request.hf_solver.adapter_name,
+                solver_version=request.hf_solver.version,
+                fidelity=Fidelity.HIGH,
+                status=SolverRunStatus.FAILED,
+                condition=anchor_request.condition,
+                iteration_index=anchor_request.iteration_index,
+                error_message=error_message,
+                settings_snapshot=request.hf_solver.settings,
+            )
+        )
+
+    return SolverAdapterResult(
+        solver_name=request.hf_solver.adapter_name,
+        solver_version=request.hf_solver.version,
+        fidelity=Fidelity.HIGH,
+        source=SampleSource.HIGH_FIDELITY,
+        requested_aoa_deg=[point.condition.aoa_deg for point in points],
+        polar_curve=PolarCurve(
+            source=SampleSource.HIGH_FIDELITY,
+            label="partial-hf",
+            points=points,
+        ),
+        solver_runs=solver_runs,
+        anchor_results=anchor_results,
+    )
+
+
+class PartialFailureThenSucceedBackend(HighFidelityExecutionBackend):
+    """Backend that returns one success and one failure before recovering."""
+
+    name = "partial-then-succeed"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def execute(
+        self,
+        analysis_id: str,
+        request: AnalysisRequest,
+        anchor_requests: list[HFAnchorRequest],
+    ) -> SolverAdapterResult:
+        self.calls += 1
+        if self.calls == 1:
+            return make_partial_result(
+                analysis_id=analysis_id,
+                request=request,
+                anchor_requests=anchor_requests,
+                succeeded_anchor_indices=[0],
+                failed_anchor_indices=[1],
+                error_message="anchor convergence failure",
+            )
+        return LocalHighFidelityExecutionBackend(MockHighFidelitySolver()).execute(
+            analysis_id,
+            request,
+            anchor_requests,
+        )
+
+
+class PartialFailureAlwaysBackend(HighFidelityExecutionBackend):
+    """Backend that leaves one anchor failing on every attempt."""
+
+    name = "partial-always-fail"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def execute(
+        self,
+        analysis_id: str,
+        request: AnalysisRequest,
+        anchor_requests: list[HFAnchorRequest],
+    ) -> SolverAdapterResult:
+        self.calls += 1
+        if len(anchor_requests) == 1:
+            return make_partial_result(
+                analysis_id=analysis_id,
+                request=request,
+                anchor_requests=anchor_requests,
+                succeeded_anchor_indices=[],
+                failed_anchor_indices=[0],
+                error_message="anchor still diverged",
+            )
+        return make_partial_result(
+            analysis_id=analysis_id,
+            request=request,
+            anchor_requests=anchor_requests,
+            succeeded_anchor_indices=[0],
+            failed_anchor_indices=[1],
+            error_message="anchor still diverged",
+        )
 
 
 class HighFidelityPipelineTests(unittest.TestCase):
@@ -174,18 +341,18 @@ class HighFidelityPipelineTests(unittest.TestCase):
         retry_repository = InMemoryAnalysisRepository()
         retry_state = make_state(request)
         retry_repository.create(retry_state)
-        retry_backend = FailOnceThenSucceedBackend()
+        retry_backend = FailOnceThenSucceedBackend(failures_before_success=2)
 
         retry_runner = HighFidelityRunner(
             repository=retry_repository,
             backend=retry_backend,
-            config=HighFidelityExecutionConfig(max_retries=1),
+            config=HighFidelityExecutionConfig(max_retries=2),
         )
         retried_state, retry_report = retry_runner.run_initial_anchors(retry_state, selection)
 
         self.assertTrue(retry_report.succeeded)
-        self.assertEqual(retry_report.attempt_count, 2)
-        self.assertEqual(retry_backend.calls, 2)
+        self.assertEqual(retry_report.attempt_count, 3)
+        self.assertEqual(retry_backend.calls, 3)
         self.assertIn("transient hf backend error", retry_report.error_messages)
         self.assertEqual(retried_state.current_stage, "high_fidelity_initial_anchors_complete")
 
@@ -211,3 +378,75 @@ class HighFidelityPipelineTests(unittest.TestCase):
             )
         )
         self.assertTrue(any("persistent hf backend error" in note for note in failed_state.notes))
+
+    def test_high_fidelity_runner_retries_only_pending_anchors_after_partial_failure(self) -> None:
+        """A partial batch should retry only the failed anchors until all succeed."""
+        request = make_request()
+        repository = InMemoryAnalysisRepository()
+        state = make_state(request)
+        repository.create(state)
+        anchor_requests = make_anchor_requests(request)
+        runner = HighFidelityRunner(
+            repository=repository,
+            backend=PartialFailureThenSucceedBackend(),
+            config=HighFidelityExecutionConfig(max_retries=1),
+        )
+
+        updated_state, report = runner.run_anchor_batch(
+            state=state,
+            anchor_requests=anchor_requests,
+            selection_notes=["partial retry test"],
+        )
+
+        self.assertTrue(report.succeeded)
+        self.assertEqual(report.attempt_count, 2)
+        self.assertEqual(report.requested_anchor_count, 2)
+        self.assertEqual(report.completed_anchor_count, 2)
+        self.assertEqual(report.failed_anchor_count, 0)
+        self.assertEqual(len(updated_state.high_fidelity_anchor_requests), 2)
+        self.assertEqual(len(updated_state.high_fidelity_anchor_results), 2)
+        self.assertTrue(
+            all(result.run_metadata.status == SolverRunStatus.SUCCEEDED for result in updated_state.high_fidelity_anchor_results)
+        )
+        self.assertEqual(len(updated_state.solver_runs), 3)
+        self.assertTrue(any(message == "anchor convergence failure" for message in report.error_messages))
+
+    def test_high_fidelity_runner_reports_partial_failure_after_retry_exhaustion(self) -> None:
+        """A partially successful batch should preserve successes and count only remaining failures."""
+        request = make_request()
+        repository = InMemoryAnalysisRepository()
+        state = make_state(request)
+        repository.create(state)
+        anchor_requests = make_anchor_requests(request)
+        runner = HighFidelityRunner(
+            repository=repository,
+            backend=PartialFailureAlwaysBackend(),
+            config=HighFidelityExecutionConfig(max_retries=1),
+        )
+
+        failed_state, report = runner.run_anchor_batch(
+            state=state,
+            anchor_requests=anchor_requests,
+            selection_notes=["partial exhaustion test"],
+        )
+
+        self.assertFalse(report.succeeded)
+        self.assertEqual(report.attempt_count, 2)
+        self.assertEqual(report.requested_anchor_count, 2)
+        self.assertEqual(report.completed_anchor_count, 1)
+        self.assertEqual(report.failed_anchor_count, 1)
+        self.assertEqual(failed_state.status, ExperimentStatus.FAILED)
+        self.assertEqual(failed_state.current_stage, "high_fidelity_batch_failed")
+        self.assertEqual(len(failed_state.high_fidelity_anchor_results), 2)
+        succeeded_results = [
+            result for result in failed_state.high_fidelity_anchor_results
+            if result.run_metadata.status == SolverRunStatus.SUCCEEDED
+        ]
+        failed_results = [
+            result for result in failed_state.high_fidelity_anchor_results
+            if result.run_metadata.status == SolverRunStatus.FAILED
+        ]
+        self.assertEqual(len(succeeded_results), 1)
+        self.assertEqual(len(failed_results), 1)
+        self.assertEqual(len(failed_state.solver_runs), 3)
+        self.assertTrue(any("anchor still diverged" in message for message in report.error_messages))

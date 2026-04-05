@@ -187,15 +187,58 @@ class HighFidelityRunner:
         error_messages: list[str] = []
         selected_requests = list(anchor_requests)
         notes = list(selection_notes or [])
+        pending_requests = list(selected_requests)
+        collected_solver_runs: list[SolverRunMetadata] = []
+        completed_results_by_key: dict[tuple[object, ...], HFAnchorResult] = {}
+        failed_run_by_key: dict[tuple[object, ...], SolverRunMetadata] = {}
         attempt_count = 0
 
         for attempt_index in range(self._config.max_retries + 1):
+            if not pending_requests:
+                break
             attempt_count = attempt_index + 1
             try:
                 solver_result = self._backend.execute(
                     analysis_id=state.analysis_id,
                     request=state.request,
+                    anchor_requests=pending_requests,
+                )
+                collected_solver_runs.extend(solver_result.solver_runs)
+                succeeded_keys = {
+                    self._anchor_key(anchor_result.anchor_request)
+                    for anchor_result in solver_result.anchor_results
+                }
+                for anchor_result in solver_result.anchor_results:
+                    completed_results_by_key[self._anchor_key(anchor_result.anchor_request)] = anchor_result
+
+                pending_key_set = {self._anchor_key(anchor_request) for anchor_request in pending_requests}
+                for solver_run in solver_result.solver_runs:
+                    if solver_run.status != SolverRunStatus.FAILED or solver_run.condition is None:
+                        continue
+                    run_key = self._run_key(solver_run)
+                    if run_key not in pending_key_set:
+                        continue
+                    failed_run_by_key[run_key] = solver_run
+                    if solver_run.error_message:
+                        error_messages.append(solver_run.error_message)
+
+                pending_requests = [
+                    anchor_request
+                    for anchor_request in pending_requests
+                    if self._anchor_key(anchor_request) not in succeeded_keys
+                ]
+                if pending_requests:
+                    continue
+
+                ordered_results = self._ordered_batch_results(
                     anchor_requests=selected_requests,
+                    completed_results_by_key=completed_results_by_key,
+                    failed_run_by_key=failed_run_by_key,
+                    analysis_id=state.analysis_id,
+                    request=state.request,
+                    default_error_message=(
+                        error_messages[-1] if error_messages else "HF execution failed."
+                    ),
                 )
                 updated_state = state.model_copy(
                     deep=True,
@@ -205,15 +248,16 @@ class HighFidelityRunner:
                         "updated_at": datetime.now(timezone.utc),
                         "high_fidelity_anchor_requests": [
                             *state.high_fidelity_anchor_requests,
-                            *selected_requests,
+                            *ordered_results["anchor_requests"],
                         ],
                         "high_fidelity_anchor_results": [
                             *state.high_fidelity_anchor_results,
-                            *solver_result.anchor_results,
+                            *ordered_results["anchor_results"],
                         ],
                         "solver_runs": [
                             *state.solver_runs,
-                            *solver_result.solver_runs,
+                            *collected_solver_runs,
+                            *ordered_results["synthetic_failure_runs"],
                         ],
                         "notes": [
                             *state.notes,
@@ -228,7 +272,7 @@ class HighFidelityRunner:
                     attempt_count=attempt_count,
                     succeeded=True,
                     requested_anchor_count=len(selected_requests),
-                    completed_anchor_count=len(solver_result.anchor_results),
+                    completed_anchor_count=len(completed_results_by_key),
                     failed_anchor_count=0,
                     error_messages=error_messages,
                 )
@@ -236,11 +280,13 @@ class HighFidelityRunner:
             except Exception as exc:
                 error_messages.append(str(exc))
 
-        failed_results = self._build_failed_results(
+        ordered_results = self._ordered_batch_results(
             analysis_id=state.analysis_id,
             request=state.request,
             anchor_requests=selected_requests,
-            error_message=error_messages[-1] if error_messages else "HF execution failed.",
+            completed_results_by_key=completed_results_by_key,
+            failed_run_by_key=failed_run_by_key,
+            default_error_message=error_messages[-1] if error_messages else "HF execution failed.",
         )
         updated_state = state.model_copy(
             deep=True,
@@ -250,15 +296,16 @@ class HighFidelityRunner:
                 "updated_at": datetime.now(timezone.utc),
                 "high_fidelity_anchor_requests": [
                     *state.high_fidelity_anchor_requests,
-                    *selected_requests,
+                    *ordered_results["anchor_requests"],
                 ],
                 "high_fidelity_anchor_results": [
                     *state.high_fidelity_anchor_results,
-                    *failed_results,
+                    *ordered_results["anchor_results"],
                 ],
                 "solver_runs": [
                     *state.solver_runs,
-                    *(result.run_metadata for result in failed_results),
+                    *collected_solver_runs,
+                    *ordered_results["synthetic_failure_runs"],
                 ],
                 "notes": [
                     *state.notes,
@@ -274,8 +321,8 @@ class HighFidelityRunner:
             attempt_count=attempt_count,
             succeeded=False,
             requested_anchor_count=len(selected_requests),
-            completed_anchor_count=0,
-            failed_anchor_count=len(selected_requests),
+            completed_anchor_count=len(completed_results_by_key),
+            failed_anchor_count=len(selected_requests) - len(completed_results_by_key),
             error_messages=error_messages,
         )
         return persisted_state, report
@@ -323,3 +370,75 @@ class HighFidelityRunner:
             )
             for anchor_request in anchor_requests
         ]
+
+    @staticmethod
+    def _anchor_key(anchor_request: HFAnchorRequest) -> tuple[object, ...]:
+        """Return a stable key for one requested HF anchor."""
+        return (
+            round(anchor_request.condition.aoa_deg, 8),
+            round(anchor_request.condition.mach, 8),
+            round(anchor_request.condition.reynolds, 3),
+            round(anchor_request.condition.sideslip_deg, 8),
+            anchor_request.iteration_index,
+        )
+
+    @staticmethod
+    def _run_key(solver_run: SolverRunMetadata) -> tuple[object, ...] | None:
+        """Return a request-comparable key for one solver run when possible."""
+        if solver_run.condition is None:
+            return None
+        return (
+            round(solver_run.condition.aoa_deg, 8),
+            round(solver_run.condition.mach, 8),
+            round(solver_run.condition.reynolds, 3),
+            round(solver_run.condition.sideslip_deg, 8),
+            solver_run.iteration_index,
+        )
+
+    def _ordered_batch_results(
+        self,
+        *,
+        analysis_id: str,
+        request: AnalysisRequest,
+        anchor_requests: list[HFAnchorRequest],
+        completed_results_by_key: dict[tuple[object, ...], HFAnchorResult],
+        failed_run_by_key: dict[tuple[object, ...], SolverRunMetadata],
+        default_error_message: str,
+    ) -> dict[str, list[object]]:
+        """Return one final per-anchor result in request order plus synthetic failures."""
+        ordered_anchor_results: list[HFAnchorResult] = []
+        ordered_anchor_requests: list[HFAnchorRequest] = []
+        synthetic_failure_runs: list[SolverRunMetadata] = []
+
+        for anchor_request in anchor_requests:
+            anchor_key = self._anchor_key(anchor_request)
+            ordered_anchor_requests.append(anchor_request)
+            if anchor_key in completed_results_by_key:
+                ordered_anchor_results.append(completed_results_by_key[anchor_key])
+                continue
+
+            failure_run = failed_run_by_key.get(anchor_key)
+            if failure_run is None:
+                failure_result = self._build_failed_results(
+                    analysis_id=analysis_id,
+                    request=request,
+                    anchor_requests=[anchor_request],
+                    error_message=default_error_message,
+                )[0]
+                synthetic_failure_runs.append(failure_result.run_metadata)
+                ordered_anchor_results.append(failure_result)
+                continue
+
+            ordered_anchor_results.append(
+                HFAnchorResult(
+                    anchor_request=anchor_request,
+                    run_metadata=failure_run,
+                    message=failure_run.error_message or default_error_message,
+                )
+            )
+
+        return {
+            "anchor_requests": ordered_anchor_requests,
+            "anchor_results": ordered_anchor_results,
+            "synthetic_failure_runs": synthetic_failure_runs,
+        }

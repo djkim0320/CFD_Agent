@@ -1,4 +1,7 @@
-"""Domain-oriented verification policy and adaptive refinement services."""
+"""Canonical runtime verification policy and adaptive refinement services.
+
+This module is the application execution path used by orchestration.
+"""
 
 from __future__ import annotations
 
@@ -272,7 +275,7 @@ class AdaptiveHighFidelityRefinementService:
 
 
 class VerificationService:
-    """Evaluate correction quality and decide whether more HF anchors are required."""
+    """Canonical runtime verifier used by the orchestration workflow."""
 
     def __init__(
         self,

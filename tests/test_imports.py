@@ -13,6 +13,7 @@ MODULES = [
     "cfd_agent.api.routers.experiments",
     "cfd_agent.cli",
     "cfd_agent.domain",
+    "cfd_agent.domain.config_types",
     "cfd_agent.domain.models",
     "cfd_agent.fusion",
     "cfd_agent.fusion.correction",
@@ -69,3 +70,11 @@ class ImportSmokeTests(unittest.TestCase):
             with self.subTest(module=module_name):
                 module = importlib.import_module(module_name)
                 self.assertIsNotNone(module)
+
+    def test_verification_aliases_expose_runtime_and_assessment_paths(self) -> None:
+        """Verification package should expose explicit runtime and compatibility aliases."""
+        verification = importlib.import_module("cfd_agent.verification")
+
+        self.assertIs(verification.RuntimeVerificationService, verification.StructuredVerificationService)
+        self.assertIsNotNone(verification.AssessmentVerificationService)
+        self.assertIsNotNone(verification.VerificationService)

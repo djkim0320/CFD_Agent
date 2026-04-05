@@ -15,6 +15,7 @@ from cfd_agent.domain import (
     ExperimentStatus,
     Fidelity,
     FlightCondition,
+    HFAnchorRequest,
     SolverSpec,
     VerificationThresholds,
 )
@@ -22,6 +23,7 @@ from cfd_agent.high_fidelity import (
     HighFidelityExecutionBackend,
     HighFidelityRunner,
     InitialHighFidelityAnchorSelector,
+    LocalHighFidelityExecutionBackend,
 )
 from cfd_agent.low_fidelity import LowFidelitySweepService
 from cfd_agent.orchestration import build_default_orchestrator
@@ -65,6 +67,27 @@ class RecordingExecutionBackend(HighFidelityExecutionBackend):
     ) -> SolverAdapterResult:
         self.calls.append((analysis_id, len(anchor_requests)))
         return self._solver.run_anchor_points(
+            analysis_id=analysis_id,
+            request=request,
+            anchor_requests=anchor_requests,
+        )
+
+
+class CapturingLocalHighFidelitySolver(MockHighFidelitySolver):
+    """Mock HF solver that records the request received from the local backend."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: list[AnalysisRequest] = []
+
+    def run_anchor_points(
+        self,
+        analysis_id: str,
+        request: AnalysisRequest,
+        anchor_requests,
+    ) -> SolverAdapterResult:
+        self.requests.append(request)
+        return super().run_anchor_points(
             analysis_id=analysis_id,
             request=request,
             anchor_requests=anchor_requests,
@@ -139,3 +162,28 @@ class StorageBackendsTests(unittest.TestCase):
         self.assertTrue(report.succeeded)
         self.assertEqual(report.backend_name, "recording")
         self.assertEqual(len(updated_state.high_fidelity_anchor_results), len(selection.selected_anchor_requests))
+
+    def test_local_backend_prepares_work_root_and_injects_default_solver_setting(self) -> None:
+        """The local HF backend should reserve a per-analysis work root without mutating input."""
+        request = make_request()
+        anchor_request = HFAnchorRequest(
+            analysis_id="analysis-local-work-root",
+            condition=FlightCondition(aoa_deg=4.0, mach=0.12, reynolds=1_200_000.0),
+            selection_reason="test anchor",
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            solver = CapturingLocalHighFidelitySolver()
+            backend = LocalHighFidelityExecutionBackend(solver, work_root=temp_dir)
+
+            result = backend.execute(
+                analysis_id="analysis-local-work-root",
+                request=request,
+                anchor_requests=[anchor_request],
+            )
+
+            expected_work_root = Path(temp_dir).resolve() / "analysis-local-work-root"
+            self.assertTrue(expected_work_root.exists())
+            self.assertEqual(solver.requests[0].hf_solver.settings["work_root"], str(expected_work_root))
+            self.assertNotIn("work_root", request.hf_solver.settings)
+            self.assertEqual(len(result.anchor_results), 1)

@@ -40,8 +40,8 @@ from cfd_agent.orchestration.tools import (
     WorkflowPlannerTool,
 )
 from cfd_agent.storage import AnalysisRepository
+from cfd_agent.verification import RuntimeVerificationService
 from cfd_agent.verification.models import AdaptiveRefinementResult
-from cfd_agent.verification.policy_impl import VerificationService as StructuredVerificationService
 
 
 class WorkflowStateData(TypedDict, total=False):
@@ -76,7 +76,7 @@ class ExperimentWorkflowGraph:
         high_fidelity_selector: InitialHighFidelityAnchorSelector,
         high_fidelity_runner: HighFidelityRunner,
         correction_service: CorrectionModelService,
-        verification_service: StructuredVerificationService,
+        verification_service: RuntimeVerificationService,
     ) -> None:
         self._repository = repository
         self._requirement_parser = requirement_parser

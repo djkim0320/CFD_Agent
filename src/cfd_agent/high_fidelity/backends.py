@@ -30,13 +30,41 @@ class HighFidelityExecutionBackend(ABC):
 
 
 class LocalHighFidelityExecutionBackend(HighFidelityExecutionBackend):
-    """Local backend that delegates directly to the configured solver adapter."""
+    """Local backend that delegates to the solver while reserving a local work root."""
 
     name = "local"
 
     def __init__(self, solver: HighFidelitySolver, work_root: str | Path | None = None) -> None:
         self._solver = solver
         self._work_root = Path(work_root) if work_root is not None else None
+
+    def _prepare_analysis_work_root(self, analysis_id: str) -> Path | None:
+        """Create a per-analysis work directory when a local work root is configured."""
+        if self._work_root is None:
+            return None
+
+        root = self._work_root.expanduser().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        analysis_work_root = root / analysis_id
+        analysis_work_root.mkdir(parents=True, exist_ok=True)
+        return analysis_work_root
+
+    @staticmethod
+    def _inject_default_work_root(
+        request: AnalysisRequest,
+        analysis_work_root: Path | None,
+    ) -> AnalysisRequest:
+        """Pass a default work root into solver settings without mutating the caller request."""
+        if analysis_work_root is None:
+            return request
+
+        hf_settings = dict(request.hf_solver.settings)
+        hf_settings.setdefault("work_root", str(analysis_work_root))
+        if hf_settings == request.hf_solver.settings:
+            return request
+
+        hf_solver = request.hf_solver.model_copy(update={"settings": hf_settings})
+        return request.model_copy(update={"hf_solver": hf_solver}, deep=True)
 
     def execute(
         self,
@@ -45,9 +73,11 @@ class LocalHighFidelityExecutionBackend(HighFidelityExecutionBackend):
         anchor_requests: Sequence[HFAnchorRequest],
     ) -> SolverAdapterResult:
         """Execute the high-fidelity solver locally."""
+        analysis_work_root = self._prepare_analysis_work_root(analysis_id)
+        request_for_execution = self._inject_default_work_root(request, analysis_work_root)
         return self._solver.run_anchor_points(
             analysis_id=analysis_id,
-            request=request,
+            request=request_for_execution,
             anchor_requests=anchor_requests,
         )
 

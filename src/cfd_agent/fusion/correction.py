@@ -422,12 +422,12 @@ class CorrectionModelService:
         *,
         anchor_pairing_tolerance_deg: float,
     ) -> list[CorrectionTrainingPoint]:
-        """Build LF/HF paired anchor samples from normalized pipeline outputs."""
-        successful_results_by_aoa = {
-            round(anchor_result.polar_point.condition.aoa_deg, 8): anchor_result
-            for anchor_result in high_fidelity_anchor_results
-            if anchor_result.polar_point is not None
-        }
+        """Build LF/HF paired anchor samples from normalized pipeline outputs.
+
+        Successful HF anchors must be unique by AoA. Duplicate successful anchors at the
+        same AoA are treated as an explicit error rather than silently overwriting one run.
+        """
+        successful_results_by_aoa = self._successful_results_by_aoa(high_fidelity_anchor_results)
 
         training_points: list[CorrectionTrainingPoint] = []
         for aoa_key in sorted(successful_results_by_aoa):
@@ -455,6 +455,25 @@ class CorrectionModelService:
             raise ValueError(msg)
 
         return training_points
+
+    @staticmethod
+    def _successful_results_by_aoa(
+        high_fidelity_anchor_results: Sequence[HFAnchorResult],
+    ) -> dict[float, HFAnchorResult]:
+        """Return successful HF anchor results keyed by AoA, rejecting duplicates."""
+        successful_results_by_aoa: dict[float, HFAnchorResult] = {}
+        for anchor_result in high_fidelity_anchor_results:
+            if anchor_result.polar_point is None:
+                continue
+            aoa_key = round(anchor_result.polar_point.condition.aoa_deg, 8)
+            if aoa_key in successful_results_by_aoa:
+                msg = (
+                    "duplicate successful HF anchor results were provided for AoA "
+                    f"{anchor_result.polar_point.condition.aoa_deg}"
+                )
+                raise ValueError(msg)
+            successful_results_by_aoa[aoa_key] = anchor_result
+        return successful_results_by_aoa
 
     @staticmethod
     def _nearest_low_fidelity_point(
@@ -504,7 +523,7 @@ class CorrectionModelService:
         model: AdditiveDiscrepancyCorrectionModel | None = None,
     ) -> AdditiveDiscrepancyCorrectionModel:
         """Fit a correction model from paired LF/HF anchor data."""
-        active_model = model or AdditiveDiscrepancyCorrectionModel()
+        active_model = model or AdditiveDiscrepancyCorrectionModel(config=self._config)
         training_points = self.build_training_points(
             request=request,
             low_fidelity_polar=low_fidelity_polar,

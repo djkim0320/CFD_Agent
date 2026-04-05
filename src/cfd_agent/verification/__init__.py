@@ -1,4 +1,12 @@
-"""Verification policy evaluation and adaptive HF refinement services."""
+"""Verification package exports.
+
+Application orchestration should use `RuntimeVerificationService` and
+`RuntimeVerificationWorkflow`, which are provided by `policy_impl`.
+
+`AssessmentVerificationService` and `AssessmentVerificationWorkflow` are
+compatibility surfaces for callers that need the `VerificationAssessment`
+response model.
+"""
 
 from cfd_agent.verification.benchmark import (
     HoldoutBenchmarkPoint,
@@ -15,19 +23,31 @@ from cfd_agent.verification.models import (
 )
 from cfd_agent.verification.policy_impl import (
     AdaptiveHighFidelityRefinementService,
-    VerificationService as StructuredVerificationService,
-    VerificationWorkflow as StructuredVerificationWorkflow,
+    VerificationService as RuntimeVerificationService,
+    VerificationWorkflow as RuntimeVerificationWorkflow,
 )
-from cfd_agent.verification.service import VerificationService, VerificationWorkflow
+from cfd_agent.verification.service import (
+    VerificationService as AssessmentVerificationService,
+    VerificationWorkflow as AssessmentVerificationWorkflow,
+)
+
+StructuredVerificationService = RuntimeVerificationService
+StructuredVerificationWorkflow = RuntimeVerificationWorkflow
+VerificationService = AssessmentVerificationService
+VerificationWorkflow = AssessmentVerificationWorkflow
 
 __all__ = [
     "AdaptiveHighFidelityRefinementService",
+    "AssessmentVerificationService",
+    "AssessmentVerificationWorkflow",
     "AdaptiveAnchorCandidateScore",
     "AdaptiveAnchorScoringConfig",
     "AdaptiveRefinementResult",
     "HoldoutBenchmarkPoint",
     "HoldoutBenchmarkReport",
     "HoldoutBenchmarkService",
+    "RuntimeVerificationService",
+    "RuntimeVerificationWorkflow",
     "StructuredVerificationService",
     "StructuredVerificationWorkflow",
     "VerificationAssessment",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import sqrt
 import unittest
 
 from cfd_agent.domain import (
@@ -65,6 +66,31 @@ def build_anchor_requests(
     ]
 
 
+def compute_expected_rmse(corrected_polar, hf_results) -> tuple[float, float, float]:
+    """Compute RMSE by pairing HF results to the nearest corrected prediction."""
+    matched_results = [result for result in hf_results if result.polar_point is not None]
+    squared_error = {"cl": 0.0, "cd": 0.0, "cm": 0.0}
+    for result in matched_results:
+        corrected_point = min(
+            corrected_polar.points,
+            key=lambda point: abs(point.condition.aoa_deg - result.polar_point.condition.aoa_deg),
+        )
+        squared_error["cl"] += (
+            corrected_point.corrected_coefficients.cl - result.polar_point.coefficients.cl
+        ) ** 2
+        squared_error["cd"] += (
+            corrected_point.corrected_coefficients.cd - result.polar_point.coefficients.cd
+        ) ** 2
+        squared_error["cm"] += (
+            corrected_point.corrected_coefficients.cm - result.polar_point.coefficients.cm
+        ) ** 2
+    return (
+        sqrt(squared_error["cl"] / len(matched_results)),
+        sqrt(squared_error["cd"] / len(matched_results)),
+        sqrt(squared_error["cm"] / len(matched_results)),
+    )
+
+
 class VerificationServiceTests(unittest.TestCase):
     """Verify the explicit stopping policy and adaptive anchor proposal logic."""
 
@@ -123,6 +149,17 @@ class VerificationServiceTests(unittest.TestCase):
         self.assertTrue(assessment.uncertainty_passed)
         self.assertEqual(assessment.failed_checks, [])
         self.assertEqual(assessment.recommended_next_anchor_requests, [])
+        self.assertIsNotNone(assessment.rmse)
+        self.assertIsNotNone(assessment.holdout_rmse)
+        expected_training_rmse = compute_expected_rmse(corrected_polar, hf_result.anchor_results)
+        expected_holdout_rmse = compute_expected_rmse(corrected_polar, holdout_result.anchor_results)
+        self.assertAlmostEqual(assessment.rmse.cl, expected_training_rmse[0], places=12)
+        self.assertAlmostEqual(assessment.rmse.cd, expected_training_rmse[1], places=12)
+        self.assertAlmostEqual(assessment.rmse.cm, expected_training_rmse[2], places=12)
+        self.assertAlmostEqual(assessment.holdout_rmse.cl, expected_holdout_rmse[0], places=12)
+        self.assertAlmostEqual(assessment.holdout_rmse.cd, expected_holdout_rmse[1], places=12)
+        self.assertAlmostEqual(assessment.holdout_rmse.cm, expected_holdout_rmse[2], places=12)
+        self.assertNotEqual(assessment.rmse.model_dump(), assessment.holdout_rmse.model_dump())
 
     def test_verification_requests_more_hf_when_uncertainty_is_too_high(self) -> None:
         """Strict uncertainty thresholds should trigger adaptive HF proposals."""
@@ -167,12 +204,16 @@ class VerificationServiceTests(unittest.TestCase):
                 *(result.run_metadata for result in hf_result.anchor_results),
             ],
             hf_anchor_results=hf_result.anchor_results,
+            iteration_index=2,
         )
 
         self.assertEqual(assessment.decision, VerificationDecision.NEEDS_MORE_HF)
         self.assertFalse(assessment.uncertainty_passed)
         self.assertGreater(len(assessment.recommended_next_anchor_requests), 0)
         self.assertGreater(len(assessment.candidate_scores), 0)
+        self.assertTrue(
+            all(anchor.iteration_index == 3 for anchor in assessment.recommended_next_anchor_requests)
+        )
         self.assertEqual(
             assessment.recommended_next_anchor_aoa_deg,
             [candidate.aoa_deg for candidate in assessment.candidate_scores[: len(assessment.recommended_next_anchor_aoa_deg)]],

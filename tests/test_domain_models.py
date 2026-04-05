@@ -75,6 +75,37 @@ class DomainModelTests(unittest.TestCase):
                 hf_solver=SolverSpec(fidelity=Fidelity.LOW, adapter_name="wrong"),
             )
 
+    def test_solver_spec_accepts_nested_settings_payload(self) -> None:
+        """Solver settings should support nested JSON-like config for future adapters."""
+        solver_spec = SolverSpec(
+            fidelity=Fidelity.HIGH,
+            adapter_name="su2",
+            settings={
+                "config_template": "cases/base.cfg",
+                "config_overrides": {
+                    "EXT_ITER": 500,
+                    "MARKER_MONITORING": ["airfoil"],
+                },
+            },
+        )
+
+        payload = solver_spec.model_dump(mode="json")
+
+        self.assertEqual(payload["settings"]["config_overrides"]["EXT_ITER"], 500)
+        self.assertEqual(
+            payload["settings"]["config_overrides"]["MARKER_MONITORING"],
+            ["airfoil"],
+        )
+
+    def test_solver_spec_rejects_non_json_settings_payload(self) -> None:
+        """Solver settings should still reject unsupported non-serializable objects."""
+        with self.assertRaises(ValidationError):
+            SolverSpec(
+                fidelity=Fidelity.HIGH,
+                adapter_name="su2",
+                settings={"config_overrides": object()},
+            )
+
     def test_polar_curve_rejects_duplicate_aoa_values(self) -> None:
         """Duplicate AoA points should fail polar-curve validation."""
         point = PolarPoint(

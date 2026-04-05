@@ -17,7 +17,11 @@ from cfd_agent.domain import (
     SolverSpec,
     VerificationPolicy,
 )
-from cfd_agent.fusion import AdditiveDiscrepancyCorrectionModel, CorrectionModelService
+from cfd_agent.fusion import (
+    AdditiveDiscrepancyCorrectionModel,
+    CorrectionModelConfig,
+    CorrectionModelService,
+)
 from cfd_agent.low_fidelity import LowFidelitySweepService
 from cfd_agent.solvers import MockHighFidelitySolver, MockLowFidelitySolver
 from cfd_agent.solvers.synthetic import hf_coefficients
@@ -185,3 +189,73 @@ class FusionCorrectionTests(unittest.TestCase):
         self.assertEqual(model.training_anchor_count, len(anchor_requests))
         self.assertEqual(len(corrected_polar.points), len(low_fidelity_result.raw_polar_curve.points))
         self.assertTrue(all(point.uncertainty.cl_std >= 0.0 for point in corrected_polar.points))
+
+    def test_service_config_is_propagated_to_default_correction_model(self) -> None:
+        """Service-level config should be applied when no explicit model instance is passed."""
+        analysis_id = "analysis-fusion-config"
+        request = make_request()
+        low_fidelity_result = LowFidelitySweepService(MockLowFidelitySolver()).run(analysis_id, request)
+        anchor_requests = build_anchor_requests(request, analysis_id)
+        high_fidelity_result = MockHighFidelitySolver().run_anchor_points(
+            analysis_id=analysis_id,
+            request=request,
+            anchor_requests=anchor_requests,
+        )
+        service = CorrectionModelService(
+            config=CorrectionModelConfig(
+                scale_features=False,
+                gp_alpha=1e-4,
+                kernel_scale=2.5,
+                anchor_pairing_tolerance_deg=0.4,
+            )
+        )
+
+        model = service.fit_model(
+            request=request,
+            low_fidelity_polar=low_fidelity_result.raw_polar_curve,
+            high_fidelity_anchor_results=high_fidelity_result.anchor_results,
+        )
+        metadata = model.serialize_metadata()
+
+        self.assertFalse(metadata["config"]["scale_features"])
+        self.assertEqual(metadata["config"]["gp_alpha"], 1e-4)
+        self.assertEqual(metadata["config"]["kernel_scale"], 2.5)
+        self.assertEqual(metadata["config"]["anchor_pairing_tolerance_deg"], 0.4)
+        self.assertFalse(metadata["targets"]["cl"]["scale_features"])
+
+    def test_duplicate_successful_hf_anchor_results_raise_explicit_error(self) -> None:
+        """Duplicate successful HF anchors at the same AoA should not be silently overwritten."""
+        analysis_id = "analysis-fusion-duplicate"
+        request = make_request()
+        low_fidelity_result = LowFidelitySweepService(MockLowFidelitySolver()).run(analysis_id, request)
+        anchor_requests = build_anchor_requests(request, analysis_id)
+        high_fidelity_result = MockHighFidelitySolver().run_anchor_points(
+            analysis_id=analysis_id,
+            request=request,
+            anchor_requests=anchor_requests,
+        )
+        duplicated_anchor_result = high_fidelity_result.anchor_results[0].model_copy(
+            deep=True,
+            update={
+                "anchor_request": high_fidelity_result.anchor_results[0].anchor_request.model_copy(
+                    update={"anchor_id": "anchor-duplicate"}
+                ),
+                "run_metadata": high_fidelity_result.anchor_results[0].run_metadata.model_copy(
+                    update={"run_id": "solver-duplicate"}
+                ),
+            },
+        )
+        service = CorrectionModelService()
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "duplicate successful HF anchor results were provided",
+        ):
+            service.fit_model(
+                request=request,
+                low_fidelity_polar=low_fidelity_result.raw_polar_curve,
+                high_fidelity_anchor_results=[
+                    *high_fidelity_result.anchor_results,
+                    duplicated_anchor_result,
+                ],
+            )

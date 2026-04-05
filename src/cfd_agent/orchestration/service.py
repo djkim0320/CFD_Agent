@@ -38,7 +38,7 @@ from cfd_agent.storage import (
     build_experiment_tracker,
 )
 from cfd_agent.settings import AppSettings, get_settings
-from cfd_agent.verification.policy_impl import VerificationService as StructuredVerificationService
+from cfd_agent.verification import RuntimeVerificationService
 
 
 class AnalysisOrchestrator:
@@ -164,7 +164,7 @@ def build_default_orchestrator(
             ),
         ),
         correction_service=CorrectionModelService(),
-        verification_service=StructuredVerificationService(),
+        verification_service=RuntimeVerificationService(),
     )
     return AnalysisOrchestrator(
         repository=repo,

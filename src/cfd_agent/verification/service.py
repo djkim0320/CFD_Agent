@@ -1,4 +1,9 @@
-"""Verification policy evaluation and adaptive HF refinement services."""
+"""Compatibility assessment-oriented verification facade.
+
+Application orchestration uses the canonical runtime verifier in
+`cfd_agent.verification.policy_impl`. This module remains available for
+tests and callers that need the `VerificationAssessment` response shape.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +15,7 @@ from cfd_agent.domain import (
     AerodynamicCoefficientUncertainty,
     AerodynamicCoefficients,
     AnalysisRequest,
+    CoefficientThresholds,
     CorrectedPolarCurve,
     CorrectedPolarPoint,
     HFAnchorRequest,
@@ -33,6 +39,7 @@ class _Metrics:
     solver_converged: bool
     physical_sanity_passed: bool
     uncertainty_passed: bool
+    rmse_passed: bool | None
     holdout_passed: bool | None
     interval_coverage: float | None
     rmse: tuple[float, float, float] | None
@@ -42,7 +49,7 @@ class _Metrics:
 
 
 class VerificationService:
-    """Evaluate corrected polars and propose the next HF anchors when needed."""
+    """Compatibility verifier returning `VerificationAssessment` for non-runtime callers."""
 
     def __init__(
         self,
@@ -65,9 +72,19 @@ class VerificationService:
         hf_anchor_results: list[HFAnchorResult] | None = None,
         holdout_hf_results: list[HFAnchorResult] | None = None,
     ) -> VerificationAssessment:
+        """Return verification metrics.
+
+        `rmse` measures fit error on the HF anchors used in the current iteration.
+        `holdout_rmse` measures optional generalization error on separate holdout HF points.
+        """
         hf_anchor_results = hf_anchor_results or []
         holdout_hf_results = holdout_hf_results or []
-        metrics = self._compute_metrics(corrected_polar, solver_runs, holdout_hf_results)
+        metrics = self._compute_metrics(
+            corrected_polar,
+            solver_runs,
+            hf_anchor_results,
+            holdout_hf_results,
+        )
         decision = self._decide(metrics, iteration_index)
         candidate_scores: list[AdaptiveAnchorCandidateScore] = []
         proposed_anchors: list[HFAnchorRequest] = []
@@ -78,6 +95,7 @@ class VerificationService:
                 low_fidelity_result=low_fidelity_result,
                 corrected_polar=corrected_polar,
                 hf_anchor_results=hf_anchor_results,
+                current_iteration=iteration_index,
             )
         return VerificationAssessment(
             analysis_id=analysis_id,
@@ -106,7 +124,9 @@ class VerificationService:
         low_fidelity_result: LowFidelitySweepResult,
         corrected_polar: CorrectedPolarCurve,
         hf_anchor_results: list[HFAnchorResult] | None = None,
+        current_iteration: int = 0,
     ) -> tuple[list[AdaptiveAnchorCandidateScore], list[HFAnchorRequest]]:
+        """Score adaptive candidates and mark them for the next HF iteration."""
         hf_anchor_results = hf_anchor_results or []
         existing_anchor_aoa_deg = {
             round(result.polar_point.condition.aoa_deg, 8)
@@ -140,7 +160,7 @@ class VerificationService:
                 analysis_id=analysis_id,
                 condition=request.operating_point.model_copy(update={"aoa_deg": item.aoa_deg}),
                 selection_reason=item.selection_reason,
-                iteration_index=0,
+                iteration_index=current_iteration + 1,
             )
             for item in selected
         ]
@@ -150,6 +170,7 @@ class VerificationService:
         self,
         corrected_polar: CorrectedPolarCurve,
         solver_runs: list[SolverRunMetadata],
+        hf_anchor_results: list[HFAnchorResult],
         holdout_hf_results: list[HFAnchorResult],
     ) -> _Metrics:
         solver_converged = bool(solver_runs) and all(run.status == SolverRunStatus.SUCCEEDED for run in solver_runs)
@@ -157,20 +178,34 @@ class VerificationService:
         max_prediction_std, interval_coverage, uncertainty_passed, uncertainty_failures = self._uncertainty_metrics(
             corrected_polar
         )
-        holdout_rmse, holdout_passed, holdout_failures = self._holdout_metrics(corrected_polar, holdout_hf_results)
+        rmse, rmse_passed, rmse_failures = self._hf_result_rmse_metrics(
+            corrected_polar=corrected_polar,
+            hf_results=hf_anchor_results,
+            thresholds=self._policy.rmse_limit,
+            failure_label="rmse",
+        )
+        holdout_threshold = self._policy.holdout_rmse_limit or self._policy.rmse_limit
+        holdout_rmse, holdout_passed, holdout_failures = self._hf_result_rmse_metrics(
+            corrected_polar=corrected_polar,
+            hf_results=holdout_hf_results,
+            thresholds=holdout_threshold,
+            failure_label="holdout_rmse",
+        )
         failed_checks: list[str] = []
         if not solver_converged:
             failed_checks.append("solver_convergence")
         failed_checks.extend(physical_failures)
         failed_checks.extend(uncertainty_failures)
+        failed_checks.extend(rmse_failures)
         failed_checks.extend(holdout_failures)
         return _Metrics(
             solver_converged=solver_converged,
             physical_sanity_passed=physical_sanity_passed,
             uncertainty_passed=uncertainty_passed,
+            rmse_passed=rmse_passed,
             holdout_passed=holdout_passed,
             interval_coverage=interval_coverage,
-            rmse=holdout_rmse,
+            rmse=rmse,
             holdout_rmse=holdout_rmse,
             max_prediction_std=max_prediction_std,
             failed_checks=failed_checks,
@@ -186,6 +221,8 @@ class VerificationService:
             unmet.append("interval_coverage")
         if metrics.max_prediction_std is None or not self._within_limits(metrics.max_prediction_std, self._policy.max_prediction_std):
             unmet.append("prediction_std")
+        if metrics.rmse_passed is False:
+            unmet.append("rmse")
         if metrics.holdout_passed is False:
             unmet.append("holdout_rmse")
         if not unmet:
@@ -235,36 +272,38 @@ class VerificationService:
             failures.append("uncertainty_limit")
         return max_std, interval_coverage, not failures, failures
 
-    def _holdout_metrics(
+    def _hf_result_rmse_metrics(
         self,
         corrected_polar: CorrectedPolarCurve,
-        holdout_hf_results: list[HFAnchorResult],
+        hf_results: list[HFAnchorResult],
+        thresholds: CoefficientThresholds,
+        failure_label: str,
     ) -> tuple[tuple[float, float, float] | None, bool | None, list[str]]:
-        if not holdout_hf_results:
+        """Compute paired corrected-vs-HF RMSE for anchors or optional holdouts."""
+        if not hf_results:
             return None, None, []
         diffs: list[tuple[float, float, float]] = []
-        for holdout in holdout_hf_results:
-            if holdout.polar_point is None:
+        for hf_result in hf_results:
+            if hf_result.run_metadata.status != SolverRunStatus.SUCCEEDED or hf_result.polar_point is None:
                 continue
             nearest = self._nearest_corrected_point(
                 corrected_polar=corrected_polar,
-                target_aoa_deg=holdout.polar_point.condition.aoa_deg,
+                target_aoa_deg=hf_result.polar_point.condition.aoa_deg,
             )
             if nearest is None:
-                return None, False, ["holdout_aoa_mismatch"]
+                return None, False, [f"{failure_label}_aoa_mismatch"]
             diffs.append(
                 (
-                    nearest.corrected_coefficients.cl - holdout.polar_point.coefficients.cl,
-                    nearest.corrected_coefficients.cd - holdout.polar_point.coefficients.cd,
-                    nearest.corrected_coefficients.cm - holdout.polar_point.coefficients.cm,
+                    nearest.corrected_coefficients.cl - hf_result.polar_point.coefficients.cl,
+                    nearest.corrected_coefficients.cd - hf_result.polar_point.coefficients.cd,
+                    nearest.corrected_coefficients.cm - hf_result.polar_point.coefficients.cm,
                 )
             )
         if not diffs:
-            return None, False, ["holdout_missing_polar_points"]
+            return None, False, [f"{failure_label}_missing_polar_points"]
         rmse = self._rmse(diffs)
-        threshold = self._policy.holdout_rmse_limit or self._policy.rmse_limit
-        passed = self._within_limits(rmse, threshold)
-        return rmse, passed, [] if passed else ["holdout_rmse"]
+        passed = self._within_limits(rmse, thresholds)
+        return rmse, passed, [] if passed else [failure_label]
 
     def _score_candidate(
         self,
@@ -380,7 +419,10 @@ class VerificationService:
 
     def _summarize(self, decision: VerificationDecision, metrics: _Metrics, proposed_anchors: list[HFAnchorRequest]) -> str:
         if decision == VerificationDecision.PASS:
-            return "Verification passed: solver convergence, polar shape, uncertainty, and holdout checks satisfied."
+            return (
+                "Verification passed: solver convergence, polar shape, uncertainty, "
+                "training-anchor RMSE, and holdout checks satisfied."
+            )
         if decision == VerificationDecision.NEEDS_MORE_HF:
             return f"Verification requires more HF anchors: proposed {len(proposed_anchors)} next anchors."
         reasons = ", ".join(metrics.failed_checks) if metrics.failed_checks else "policy failure"
@@ -388,7 +430,7 @@ class VerificationService:
 
 
 class VerificationWorkflow:
-    """Describe the future verification and adaptive-refinement stages."""
+    """Compatibility planning surface for the assessment-oriented verifier."""
 
     def build_plan(self, request: AnalysisRequest) -> WorkflowPlan:
         return WorkflowPlan(

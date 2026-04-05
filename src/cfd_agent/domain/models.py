@@ -1,4 +1,8 @@
-"""Core domain, result, and execution-state schemas for the CFD agent."""
+"""Core domain, result, and execution-state schemas for the CFD agent.
+
+Reusable nested solver-config typing lives in ``cfd_agent.domain.config_types`` so
+this module can stay centered on the public schema surface.
+"""
 
 from __future__ import annotations
 
@@ -17,6 +21,8 @@ from pydantic import (
     computed_field,
     model_validator,
 )
+
+from cfd_agent.domain.config_types import SolverSettings
 
 
 MODEL_CONFIG = ConfigDict(extra="forbid", populate_by_name=True)
@@ -172,7 +178,7 @@ class SolverSpec(BaseModel):
     fidelity: Fidelity
     adapter_name: str = Field(min_length=1)
     version: str = "mock"
-    settings: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    settings: SolverSettings = Field(default_factory=dict)
     timeout_seconds: PositiveFloat | None = None
 
 
@@ -308,7 +314,7 @@ class SolverRunMetadata(BaseModel):
     wall_time_seconds: NonNegativeFloat | None = None
     artifacts_uri: str | None = None
     error_message: str | None = None
-    settings_snapshot: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    settings_snapshot: SolverSettings = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_timestamps(self) -> "SolverRunMetadata":
