@@ -192,8 +192,9 @@ class HighFidelityRunner:
         completed_results_by_key: dict[tuple[object, ...], HFAnchorResult] = {}
         failed_run_by_key: dict[tuple[object, ...], SolverRunMetadata] = {}
         attempt_count = 0
+        max_attempts = self._config.max_retries + 1
 
-        for attempt_index in range(self._config.max_retries + 1):
+        for attempt_index in range(max_attempts):
             if not pending_requests:
                 break
             attempt_count = attempt_index + 1
@@ -203,33 +204,36 @@ class HighFidelityRunner:
                     request=state.request,
                     anchor_requests=pending_requests,
                 )
-                collected_solver_runs.extend(solver_result.solver_runs)
-                succeeded_keys = {
-                    self._anchor_key(anchor_result.anchor_request)
-                    for anchor_result in solver_result.anchor_results
-                }
-                for anchor_result in solver_result.anchor_results:
-                    completed_results_by_key[self._anchor_key(anchor_result.anchor_request)] = anchor_result
+            except Exception as exc:
+                self._record_error_message(error_messages, str(exc))
+                if attempt_count >= max_attempts:
+                    break
+                continue
 
-                pending_key_set = {self._anchor_key(anchor_request) for anchor_request in pending_requests}
-                for solver_run in solver_result.solver_runs:
-                    if solver_run.status != SolverRunStatus.FAILED or solver_run.condition is None:
-                        continue
-                    run_key = self._run_key(solver_run)
-                    if run_key not in pending_key_set:
-                        continue
-                    failed_run_by_key[run_key] = solver_run
-                    if solver_run.error_message:
-                        error_messages.append(solver_run.error_message)
+            collected_solver_runs.extend(solver_result.solver_runs)
+            succeeded_keys = {
+                self._anchor_key(anchor_result.anchor_request)
+                for anchor_result in solver_result.anchor_results
+            }
+            for anchor_result in solver_result.anchor_results:
+                completed_results_by_key[self._anchor_key(anchor_result.anchor_request)] = anchor_result
 
-                pending_requests = [
-                    anchor_request
-                    for anchor_request in pending_requests
-                    if self._anchor_key(anchor_request) not in succeeded_keys
-                ]
-                if pending_requests:
+            pending_key_set = {self._anchor_key(anchor_request) for anchor_request in pending_requests}
+            for solver_run in solver_result.solver_runs:
+                if solver_run.status != SolverRunStatus.FAILED or solver_run.condition is None:
                     continue
+                run_key = self._run_key(solver_run)
+                if run_key not in pending_key_set:
+                    continue
+                failed_run_by_key[run_key] = solver_run
+                self._record_error_message(error_messages, solver_run.error_message)
 
+            pending_requests = [
+                anchor_request
+                for anchor_request in pending_requests
+                if self._anchor_key(anchor_request) not in succeeded_keys
+            ]
+            if not pending_requests:
                 ordered_results = self._ordered_batch_results(
                     anchor_requests=selected_requests,
                     completed_results_by_key=completed_results_by_key,
@@ -277,8 +281,9 @@ class HighFidelityRunner:
                     error_messages=error_messages,
                 )
                 return persisted_state, report
-            except Exception as exc:
-                error_messages.append(str(exc))
+
+            if attempt_count >= max_attempts:
+                break
 
         ordered_results = self._ordered_batch_results(
             analysis_id=state.analysis_id,
@@ -326,6 +331,14 @@ class HighFidelityRunner:
             error_messages=error_messages,
         )
         return persisted_state, report
+
+    @staticmethod
+    def _record_error_message(error_messages: list[str], message: str | None) -> None:
+        """Preserve distinct non-empty error messages in the order they occur."""
+        if not message:
+            return
+        if message not in error_messages:
+            error_messages.append(message)
 
     def run_adaptive_anchors(
         self,

@@ -227,7 +227,7 @@ class LocalSubprocessHighFidelityExecutionBackend(SubprocessHighFidelityExecutio
 
 
 class SlurmHighFidelityExecutionBackend(SubprocessHighFidelityExecutionBackend):
-    """Placeholder interface for a future Slurm-backed execution backend."""
+    """Explicit placeholder for a future Slurm-backed execution backend."""
 
     name = "slurm"
 
@@ -261,11 +261,10 @@ def build_high_fidelity_execution_backend(
     if settings.hf_execution_backend == "local":
         return LocalHighFidelityExecutionBackend(solver, work_root=settings.hf_work_root)
     if settings.hf_execution_backend == "slurm":
-        return SlurmHighFidelityExecutionBackend(
-            executable="sbatch",
-            timeout_seconds=None,
-            working_directory=settings.hf_work_root,
-            environment={},
+        msg = (
+            "hf_execution_backend='slurm' is not implemented yet. "
+            "Use hf_execution_backend='local' for the current mock-first workflow."
         )
+        raise NotImplementedError(msg)
     msg = f"Unsupported hf_execution_backend: {settings.hf_execution_backend}"
     raise ValueError(msg)

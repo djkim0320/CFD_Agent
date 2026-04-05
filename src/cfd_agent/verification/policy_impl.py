@@ -295,7 +295,13 @@ class VerificationService:
         current_iteration: int = 0,
         active_constraints: Sequence[ActiveCoefficientConstraint] | None = None,
     ) -> tuple[VerificationReport, AdaptiveRefinementResult | None]:
-        """Return the verification report and any adaptive refinement proposal."""
+        """Return the verification report and any adaptive refinement proposal.
+
+        `rmse` measures corrected-vs-HF error on successful training anchors.
+        `holdout_rmse` measures corrected-vs-HF error on successful holdout HF points.
+        When `holdout_rmse_limit` is not configured, holdout gating falls back to
+        `rmse_limit`.
+        """
         policy = request.verification_policy
         holdout_results = list(holdout_anchor_results or [])
         all_results = [*high_fidelity_anchor_results, *holdout_results]
@@ -323,16 +329,24 @@ class VerificationService:
         uncertainty_fraction = len(uncertainty_violation_aoa_deg) / max(len(corrected_polar.points), 1)
         uncertainty_ok = uncertainty_fraction <= policy.max_uncertainty_violation_fraction
 
+        training_rmse, training_error_ok, training_failed_checks = self._evaluate_paired_rmse(
+            corrected_polar=corrected_polar,
+            hf_anchor_results=successful_training_results,
+            tolerance_deg=policy.holdout_match_tolerance_deg,
+            thresholds=policy.rmse_limit,
+            failure_label="training_rmse_threshold_exceeded",
+        )
+        holdout_thresholds = policy.holdout_rmse_limit or policy.rmse_limit
         holdout_rmse, interval_coverage, holdout_evaluated_count = self._evaluate_holdouts(
             corrected_polar=corrected_polar,
             holdout_anchor_results=holdout_results,
-            request=request,
+            tolerance_deg=policy.holdout_match_tolerance_deg,
         )
         holdout_error_ok = None
         if holdout_evaluated_count > 0 and holdout_rmse is not None:
             holdout_error_ok = self._coefficients_within_thresholds(
                 coefficients=holdout_rmse,
-                thresholds=policy.rmse_limit,
+                thresholds=holdout_thresholds,
             ) and (interval_coverage is None or interval_coverage >= policy.min_interval_coverage)
 
         successful_training_anchor_aoa_deg = {
@@ -349,13 +363,14 @@ class VerificationService:
         failed_checks.extend(physical_failed_checks)
         if not uncertainty_ok:
             failed_checks.append("uncertainty_threshold_exceeded")
+        failed_checks.extend(training_failed_checks)
         if holdout_error_ok is False:
             failed_checks.append("holdout_error_threshold_exceeded")
 
         proposal: AdaptiveRefinementResult | None = None
         if not solver_convergence_ok or not physical_sanity_ok:
             status = VerificationStatus.FAIL
-        elif uncertainty_ok and holdout_error_ok is not False:
+        elif uncertainty_ok and training_error_ok is not False and holdout_error_ok is not False:
             status = VerificationStatus.PASS
         else:
             can_refine = current_iteration < policy.max_iterations and refinement_budget_remaining > 0
@@ -382,7 +397,7 @@ class VerificationService:
         report = VerificationReport(
             status=status,
             evaluated_anchor_count=len(all_results),
-            rmse=holdout_rmse,
+            rmse=training_rmse,
             holdout_rmse=holdout_rmse,
             max_prediction_std=max_prediction_std,
             interval_coverage=interval_coverage,
@@ -571,7 +586,7 @@ class VerificationService:
         *,
         corrected_polar: CorrectedPolarCurve,
         holdout_anchor_results: Sequence[HFAnchorResult],
-        request: AnalysisRequest,
+        tolerance_deg: float,
     ) -> tuple[AerodynamicCoefficients | None, float | None, int]:
         """Evaluate holdout HF points against corrected predictions."""
         successful_holdouts = [
@@ -594,7 +609,7 @@ class VerificationService:
             corrected_point = self._nearest_corrected_point(
                 corrected_polar=corrected_polar,
                 aoa_deg=holdout_point.condition.aoa_deg,
-                tolerance_deg=request.verification_policy.holdout_match_tolerance_deg,
+                tolerance_deg=tolerance_deg,
             )
             matched_count += 1
             squared_error["cl"] += (
@@ -626,6 +641,54 @@ class VerificationService:
         )
         interval_coverage = interval_hits / interval_total if interval_total else None
         return rmse, interval_coverage, matched_count
+
+    def _evaluate_paired_rmse(
+        self,
+        *,
+        corrected_polar: CorrectedPolarCurve,
+        hf_anchor_results: Sequence[HFAnchorResult],
+        tolerance_deg: float,
+        thresholds: CoefficientThresholds,
+        failure_label: str,
+    ) -> tuple[AerodynamicCoefficients | None, bool | None, list[str]]:
+        """Evaluate paired corrected-vs-HF RMSE for training anchors or holdouts."""
+        successful_results = [
+            result
+            for result in hf_anchor_results
+            if result.run_metadata.status == SolverRunStatus.SUCCEEDED and result.polar_point is not None
+        ]
+        if not successful_results:
+            return None, None, []
+
+        squared_error = {"cl": 0.0, "cd": 0.0, "cm": 0.0}
+        matched_count = 0
+        for hf_result in successful_results:
+            polar_point = hf_result.polar_point
+            if polar_point is None:
+                continue
+            corrected_point = self._nearest_corrected_point(
+                corrected_polar=corrected_polar,
+                aoa_deg=polar_point.condition.aoa_deg,
+                tolerance_deg=tolerance_deg,
+            )
+            matched_count += 1
+            squared_error["cl"] += (
+                corrected_point.corrected_coefficients.cl - polar_point.coefficients.cl
+            ) ** 2
+            squared_error["cd"] += (
+                corrected_point.corrected_coefficients.cd - polar_point.coefficients.cd
+            ) ** 2
+            squared_error["cm"] += (
+                corrected_point.corrected_coefficients.cm - polar_point.coefficients.cm
+            ) ** 2
+
+        rmse = AerodynamicCoefficients(
+            cl=sqrt(squared_error["cl"] / matched_count),
+            cd=sqrt(squared_error["cd"] / matched_count),
+            cm=sqrt(squared_error["cm"] / matched_count),
+        )
+        passed = self._coefficients_within_thresholds(coefficients=rmse, thresholds=thresholds)
+        return rmse, passed, [] if passed else [failure_label]
 
     @staticmethod
     def _nearest_corrected_point(

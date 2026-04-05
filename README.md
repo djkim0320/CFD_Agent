@@ -141,6 +141,8 @@ Core runtime:
 - `CFD_AGENT_HF_WORK_ROOT`
 - `CFD_AGENT_HF_SLURM_PARTITION`
 
+`CFD_AGENT_HF_EXECUTION_BACKEND=slurm` is reserved for future HPC work but is not executable yet. The current application raises a clear `NotImplementedError` at backend construction time; keep this value at `local` for the supported mock-first and real-local workflows.
+
 Real solver gating:
 
 - `CFD_AGENT_ENABLE_XFOIL`
@@ -191,5 +193,6 @@ Conditional real-solver smoke tests are skipped automatically unless the local t
 - XFOIL support is best when using built-in NACA shapes or local coordinate files without complicated preprocessing.
 - SU2 support expects the user to provide a working base config and mesh; mesh generation and case setup are not automated yet.
 - HF execution is still synchronous. The `slurm` backend seam exists, but actual submission and result collection are not implemented.
+- Choosing `hf_execution_backend=slurm` is intentionally unsupported today and fails early with an explicit message instead of silently pretending to submit jobs.
 - SQLite currently stores full `ExperimentState` JSON snapshots, which is simple for MVP use but not optimized for analytics queries.
 - Postgres and MLflow remain optional and are not exercised in the default test path.

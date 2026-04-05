@@ -267,6 +267,7 @@ class VerificationThresholds(BaseModel):
     max_uncertainty_violation_fraction: float = Field(default=0.0, ge=0.0, le=1.0)
     holdout_match_tolerance_deg: PositiveFloat = 0.5
     rmse_limit: CoefficientThresholds = Field(default_factory=CoefficientThresholds)
+    holdout_rmse_limit: CoefficientThresholds | None = None
     max_prediction_std: CoefficientThresholds = Field(
         default_factory=lambda: CoefficientThresholds(cl=0.1, cd=0.02, cm=0.05)
     )

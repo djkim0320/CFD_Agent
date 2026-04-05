@@ -95,6 +95,34 @@ class FailOnceThenSucceedBackend(HighFidelityExecutionBackend):
         return self._delegate.execute(analysis_id, request, anchor_requests)
 
 
+class DistinctMessageRetryBackend(HighFidelityExecutionBackend):
+    """Backend that raises a sequence of exceptions before optionally succeeding."""
+
+    name = "distinct-message-retry"
+
+    def __init__(self, messages: list[str], *, succeed_after_messages: bool) -> None:
+        self.calls = 0
+        self._messages = list(messages)
+        self._succeed_after_messages = succeed_after_messages
+        self._delegate = LocalHighFidelityExecutionBackend(MockHighFidelitySolver())
+
+    def execute(
+        self,
+        analysis_id: str,
+        request: AnalysisRequest,
+        anchor_requests,
+    ) -> SolverAdapterResult:
+        if self.calls < len(self._messages):
+            message = self._messages[self.calls]
+            self.calls += 1
+            raise RuntimeError(message)
+
+        self.calls += 1
+        if not self._succeed_after_messages:
+            raise RuntimeError(self._messages[-1] if self._messages else "persistent hf backend error")
+        return self._delegate.execute(analysis_id, request, anchor_requests)
+
+
 class AlwaysFailBackend(HighFidelityExecutionBackend):
     """Test backend that always fails for retry/failure-reporting checks."""
 
@@ -211,6 +239,7 @@ class PartialFailureThenSucceedBackend(HighFidelityExecutionBackend):
 
     def __init__(self) -> None:
         self.calls = 0
+        self.requested_anchor_counts: list[int] = []
 
     def execute(
         self,
@@ -219,6 +248,7 @@ class PartialFailureThenSucceedBackend(HighFidelityExecutionBackend):
         anchor_requests: list[HFAnchorRequest],
     ) -> SolverAdapterResult:
         self.calls += 1
+        self.requested_anchor_counts.append(len(anchor_requests))
         if self.calls == 1:
             return make_partial_result(
                 analysis_id=analysis_id,
@@ -242,6 +272,7 @@ class PartialFailureAlwaysBackend(HighFidelityExecutionBackend):
 
     def __init__(self) -> None:
         self.calls = 0
+        self.requested_anchor_counts: list[int] = []
 
     def execute(
         self,
@@ -250,6 +281,7 @@ class PartialFailureAlwaysBackend(HighFidelityExecutionBackend):
         anchor_requests: list[HFAnchorRequest],
     ) -> SolverAdapterResult:
         self.calls += 1
+        self.requested_anchor_counts.append(len(anchor_requests))
         if len(anchor_requests) == 1:
             return make_partial_result(
                 analysis_id=analysis_id,
@@ -379,6 +411,67 @@ class HighFidelityPipelineTests(unittest.TestCase):
         )
         self.assertTrue(any("persistent hf backend error" in note for note in failed_state.notes))
 
+    def test_high_fidelity_runner_preserves_distinct_exception_messages_until_success(self) -> None:
+        """Exception-driven retries should preserve distinct messages across attempts."""
+        request = make_request()
+        repository = InMemoryAnalysisRepository()
+        state = make_state(request)
+        repository.create(state)
+        selection = InitialHighFidelityAnchorSelector().select(
+            "analysis-test",
+            request,
+            LowFidelitySweepService(MockLowFidelitySolver()).run("analysis-test", request),
+        )
+        backend = DistinctMessageRetryBackend(
+            ["transient hf backend error #1", "transient hf backend error #2"],
+            succeed_after_messages=True,
+        )
+        runner = HighFidelityRunner(
+            repository=repository,
+            backend=backend,
+            config=HighFidelityExecutionConfig(max_retries=2),
+        )
+
+        updated_state, report = runner.run_initial_anchors(state, selection)
+
+        self.assertTrue(report.succeeded)
+        self.assertEqual(report.attempt_count, 3)
+        self.assertEqual(report.error_messages, ["transient hf backend error #1", "transient hf backend error #2"])
+        self.assertEqual(len(updated_state.high_fidelity_anchor_results), len(selection.selected_anchor_requests))
+        self.assertTrue(
+            all(result.run_metadata.status == SolverRunStatus.SUCCEEDED for result in updated_state.high_fidelity_anchor_results)
+        )
+
+    def test_high_fidelity_runner_fails_after_exception_retries_are_exhausted(self) -> None:
+        """Exception-driven failures should not report terminal failure before retries are exhausted."""
+        request = make_request()
+        repository = InMemoryAnalysisRepository()
+        state = make_state(request)
+        repository.create(state)
+        selection = InitialHighFidelityAnchorSelector().select(
+            "analysis-test",
+            request,
+            LowFidelitySweepService(MockLowFidelitySolver()).run("analysis-test", request),
+        )
+        backend = DistinctMessageRetryBackend(
+            ["persistent hf backend error #1", "persistent hf backend error #2"],
+            succeed_after_messages=False,
+        )
+        runner = HighFidelityRunner(
+            repository=repository,
+            backend=backend,
+            config=HighFidelityExecutionConfig(max_retries=1),
+        )
+
+        failed_state, report = runner.run_initial_anchors(state, selection)
+
+        self.assertFalse(report.succeeded)
+        self.assertEqual(report.attempt_count, 2)
+        self.assertEqual(report.failed_anchor_count, len(selection.selected_anchor_requests))
+        self.assertEqual(report.error_messages, ["persistent hf backend error #1", "persistent hf backend error #2"])
+        self.assertEqual(failed_state.status, ExperimentStatus.FAILED)
+        self.assertTrue(any("persistent hf backend error #2" in note for note in failed_state.notes))
+
     def test_high_fidelity_runner_retries_only_pending_anchors_after_partial_failure(self) -> None:
         """A partial batch should retry only the failed anchors until all succeed."""
         request = make_request()
@@ -386,9 +479,10 @@ class HighFidelityPipelineTests(unittest.TestCase):
         state = make_state(request)
         repository.create(state)
         anchor_requests = make_anchor_requests(request)
+        backend = PartialFailureThenSucceedBackend()
         runner = HighFidelityRunner(
             repository=repository,
-            backend=PartialFailureThenSucceedBackend(),
+            backend=backend,
             config=HighFidelityExecutionConfig(max_retries=1),
         )
 
@@ -400,6 +494,7 @@ class HighFidelityPipelineTests(unittest.TestCase):
 
         self.assertTrue(report.succeeded)
         self.assertEqual(report.attempt_count, 2)
+        self.assertEqual(backend.requested_anchor_counts, [2, 1])
         self.assertEqual(report.requested_anchor_count, 2)
         self.assertEqual(report.completed_anchor_count, 2)
         self.assertEqual(report.failed_anchor_count, 0)
@@ -418,9 +513,10 @@ class HighFidelityPipelineTests(unittest.TestCase):
         state = make_state(request)
         repository.create(state)
         anchor_requests = make_anchor_requests(request)
+        backend = PartialFailureAlwaysBackend()
         runner = HighFidelityRunner(
             repository=repository,
-            backend=PartialFailureAlwaysBackend(),
+            backend=backend,
             config=HighFidelityExecutionConfig(max_retries=1),
         )
 
@@ -432,6 +528,7 @@ class HighFidelityPipelineTests(unittest.TestCase):
 
         self.assertFalse(report.succeeded)
         self.assertEqual(report.attempt_count, 2)
+        self.assertEqual(backend.requested_anchor_counts, [2, 1])
         self.assertEqual(report.requested_anchor_count, 2)
         self.assertEqual(report.completed_anchor_count, 1)
         self.assertEqual(report.failed_anchor_count, 1)

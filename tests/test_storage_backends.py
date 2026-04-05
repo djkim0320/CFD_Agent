@@ -24,6 +24,7 @@ from cfd_agent.high_fidelity import (
     HighFidelityRunner,
     InitialHighFidelityAnchorSelector,
     LocalHighFidelityExecutionBackend,
+    build_high_fidelity_execution_backend,
 )
 from cfd_agent.low_fidelity import LowFidelitySweepService
 from cfd_agent.orchestration import build_default_orchestrator
@@ -187,3 +188,13 @@ class StorageBackendsTests(unittest.TestCase):
             self.assertEqual(solver.requests[0].hf_solver.settings["work_root"], str(expected_work_root))
             self.assertNotIn("work_root", request.hf_solver.settings)
             self.assertEqual(len(result.anchor_results), 1)
+
+    def test_slurm_backend_selection_is_explicitly_unsupported(self) -> None:
+        """Selecting the Slurm backend should fail early with a clear message."""
+        with self.assertRaises(NotImplementedError) as context:
+            build_high_fidelity_execution_backend(
+                AppSettings(hf_execution_backend="slurm"),
+                solver=MockHighFidelitySolver(),
+            )
+
+        self.assertIn("not implemented yet", str(context.exception))

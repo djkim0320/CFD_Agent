@@ -79,6 +79,12 @@ Request notes:
 
 The orchestration layer already depends on an execution backend abstraction, so the future Slurm path should plug in beneath `HighFidelityExecutionBackend` rather than changing the workflow graph.
 
+Current status:
+
+- `hf_execution_backend=slurm` is a documented placeholder only
+- backend construction fails fast with `NotImplementedError`
+- supported execution today is still `hf_execution_backend=local`
+
 Recommended rollout:
 
 1. render one case directory per HF anchor
