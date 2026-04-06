@@ -15,7 +15,9 @@ from cfd_agent.verification.benchmark import (
     HoldoutBenchmarkService,
 )
 from cfd_agent.verification.fidelity import (
+    DiscrepancyFidelityIndicatorService,
     DynamicFidelityIndicatorService,
+    FidelityIndicatorRouter,
     FidelityIndicatorService,
 )
 from cfd_agent.verification.models import (
@@ -23,7 +25,11 @@ from cfd_agent.verification.models import (
     AdaptiveAnchorCandidateScore,
     AdaptiveAnchorScoringConfig,
     AnchorSelectionDecision,
+    BoundaryDFIConfig,
     CandidatePoint,
+    DFIIndicatorName,
+    DiscrepancyDFIConfig,
+    DynamicFidelityIndicatorConfig,
     VerificationAssessment,
     VerificationDecision,
     VerificationPolicyConfig,
@@ -51,8 +57,14 @@ __all__ = [
     "AdaptiveAnchorScoringConfig",
     "AdaptiveRefinementResult",
     "AnchorSelectionDecision",
+    "BoundaryDFIConfig",
     "CandidatePoint",
+    "DFIIndicatorName",
+    "DiscrepancyDFIConfig",
+    "DiscrepancyFidelityIndicatorService",
     "DynamicFidelityIndicatorService",
+    "DynamicFidelityIndicatorConfig",
+    "FidelityIndicatorRouter",
     "FidelityIndicatorService",
     "HoldoutBenchmarkPoint",
     "HoldoutBenchmarkReport",

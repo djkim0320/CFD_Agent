@@ -22,7 +22,13 @@ from cfd_agent.domain import (
     PolarCurve,
     WorkflowPlan,
 )
-from cfd_agent.fusion.models import CorrectionPredictionPoint, CorrectionTrainingPoint
+from cfd_agent.fusion.models import (
+    CCFTrackingConfig,
+    CorrectionPredictionPoint,
+    CorrectionTrainingPoint,
+    DiscrepancyCoefficients,
+    HighFidelityTrainingPoint,
+)
 
 
 MODEL_CONFIG = ConfigDict(extra="forbid")
@@ -42,6 +48,7 @@ class CorrectionModelConfig(BaseModel):
     kernel_noise_level: PositiveFloat = 1e-6
     scale_features: bool = True
     random_state: NonNegativeInt = 0
+    ccf_tracking: CCFTrackingConfig = Field(default_factory=CCFTrackingConfig)
 
 
 class DiscrepancyRegressor(ABC):
@@ -322,6 +329,32 @@ class AdditiveDiscrepancyCorrectionModel:
         if not ordered_points:
             return []
 
+        discrepancy_predictions = self.predict_discrepancy(ordered_points)
+
+        corrected_coefficients: list[AerodynamicCoefficients] = []
+        for index, point in enumerate(ordered_points):
+            corrected_coefficients.append(
+                AerodynamicCoefficients(
+                    cl=point.low_fidelity_coefficients.cl + discrepancy_predictions[index].cl,
+                    cd=max(
+                        0.0,
+                        point.low_fidelity_coefficients.cd + discrepancy_predictions[index].cd,
+                    ),
+                    cm=point.low_fidelity_coefficients.cm + discrepancy_predictions[index].cm,
+                )
+            )
+        return corrected_coefficients
+
+    def predict_discrepancy(
+        self,
+        prediction_points: Sequence[CorrectionPredictionPoint],
+    ) -> list[DiscrepancyCoefficients]:
+        """Predict additive discrepancy means relative to the LF baseline."""
+        ordered_points = list(prediction_points)
+        self._ensure_fitted()
+        if not ordered_points:
+            return []
+
         discrepancy_predictions = {
             target_name: self._models[target_name].predict(
                 self._feature_builder.build_matrix(
@@ -331,26 +364,32 @@ class AdditiveDiscrepancyCorrectionModel:
             )
             for target_name in CORRECTION_TARGETS
         }
-
-        corrected_coefficients: list[AerodynamicCoefficients] = []
-        for index, point in enumerate(ordered_points):
-            corrected_coefficients.append(
-                AerodynamicCoefficients(
-                    cl=point.low_fidelity_coefficients.cl + float(discrepancy_predictions["cl"][index]),
-                    cd=max(
-                        0.0,
-                        point.low_fidelity_coefficients.cd + float(discrepancy_predictions["cd"][index]),
-                    ),
-                    cm=point.low_fidelity_coefficients.cm + float(discrepancy_predictions["cm"][index]),
-                )
+        return [
+            DiscrepancyCoefficients(
+                cl=float(discrepancy_predictions["cl"][index]),
+                cd=float(discrepancy_predictions["cd"][index]),
+                cm=float(discrepancy_predictions["cm"][index]),
             )
-        return corrected_coefficients
+            for index in range(len(ordered_points))
+        ]
 
     def predict_std(
         self,
         prediction_points: Sequence[CorrectionPredictionPoint],
     ) -> list[AerodynamicCoefficientUncertainty]:
         """Predict per-coefficient uncertainty across a batch of LF points."""
+        ordered_points = list(prediction_points)
+        self._ensure_fitted()
+        if not ordered_points:
+            return []
+
+        return self.predict_discrepancy_std(ordered_points)
+
+    def predict_discrepancy_std(
+        self,
+        prediction_points: Sequence[CorrectionPredictionPoint],
+    ) -> list[AerodynamicCoefficientUncertainty]:
+        """Predict discrepancy uncertainty relative to the LF baseline."""
         ordered_points = list(prediction_points)
         self._ensure_fitted()
         if not ordered_points:
@@ -427,6 +466,48 @@ class CorrectionModelService:
         Successful HF anchors must be unique by AoA. Duplicate successful anchors at the
         same AoA are treated as an explicit error rather than silently overwriting one run.
         """
+        return self._build_collocated_training_points(
+            request=request,
+            low_fidelity_polar=low_fidelity_polar,
+            high_fidelity_anchor_results=high_fidelity_anchor_results,
+            anchor_pairing_tolerance_deg=anchor_pairing_tolerance_deg,
+            require_non_empty=True,
+        )
+
+    def build_high_fidelity_training_points(
+        self,
+        request: AnalysisRequest,
+        high_fidelity_anchor_results: Sequence[HFAnchorResult],
+    ) -> list[HighFidelityTrainingPoint]:
+        """Build reusable HF-only training samples for non-collocated VF backbones."""
+        successful_results_by_aoa = self._successful_results_by_aoa(high_fidelity_anchor_results)
+        high_fidelity_training_points: list[HighFidelityTrainingPoint] = []
+        for aoa_key in sorted(successful_results_by_aoa):
+            high_fidelity_point = successful_results_by_aoa[aoa_key].polar_point
+            if high_fidelity_point is None:
+                continue
+            high_fidelity_training_points.append(
+                HighFidelityTrainingPoint(
+                    geometry=request.geometry,
+                    condition=high_fidelity_point.condition,
+                    high_fidelity_coefficients=high_fidelity_point.coefficients,
+                )
+            )
+        if not high_fidelity_training_points:
+            msg = "at least one successful HF anchor result is required for correction fitting"
+            raise ValueError(msg)
+        return high_fidelity_training_points
+
+    def _build_collocated_training_points(
+        self,
+        *,
+        request: AnalysisRequest,
+        low_fidelity_polar: PolarCurve,
+        high_fidelity_anchor_results: Sequence[HFAnchorResult],
+        anchor_pairing_tolerance_deg: float,
+        require_non_empty: bool,
+    ) -> list[CorrectionTrainingPoint]:
+        """Build collocated LF/HF samples, optionally allowing zero matched pairs."""
         successful_results_by_aoa = self._successful_results_by_aoa(high_fidelity_anchor_results)
 
         training_points: list[CorrectionTrainingPoint] = []
@@ -434,12 +515,16 @@ class CorrectionModelService:
             high_fidelity_point = successful_results_by_aoa[aoa_key].polar_point
             if high_fidelity_point is None:
                 continue
-
-            low_fidelity_point = self._nearest_low_fidelity_point(
-                anchor_aoa_deg=high_fidelity_point.condition.aoa_deg,
-                low_fidelity_polar=low_fidelity_polar,
-                tolerance_deg=anchor_pairing_tolerance_deg,
-            )
+            try:
+                low_fidelity_point = self._nearest_low_fidelity_point(
+                    anchor_aoa_deg=high_fidelity_point.condition.aoa_deg,
+                    low_fidelity_polar=low_fidelity_polar,
+                    tolerance_deg=anchor_pairing_tolerance_deg,
+                )
+            except ValueError:
+                if require_non_empty:
+                    raise
+                continue
 
             training_points.append(
                 CorrectionTrainingPoint(
@@ -450,7 +535,7 @@ class CorrectionModelService:
                 )
             )
 
-        if not training_points:
+        if require_non_empty and not training_points:
             msg = "at least one successful HF anchor result is required for correction fitting"
             raise ValueError(msg)
 
@@ -524,6 +609,29 @@ class CorrectionModelService:
     ) -> AdditiveDiscrepancyCorrectionModel:
         """Fit a correction model from paired LF/HF anchor data."""
         active_model = model or AdditiveDiscrepancyCorrectionModel(config=self._config)
+        if hasattr(active_model, "fit_variable_fidelity"):
+            prediction_points = self.build_prediction_points(
+                request=request,
+                low_fidelity_polar=low_fidelity_polar,
+            )
+            high_fidelity_samples = self.build_high_fidelity_training_points(
+                request=request,
+                high_fidelity_anchor_results=high_fidelity_anchor_results,
+            )
+            collocated_training_points = self._build_collocated_training_points(
+                request=request,
+                low_fidelity_polar=low_fidelity_polar,
+                high_fidelity_anchor_results=high_fidelity_anchor_results,
+                anchor_pairing_tolerance_deg=self._config.anchor_pairing_tolerance_deg,
+                require_non_empty=False,
+            )
+            active_model.fit_variable_fidelity(
+                low_fidelity_samples=prediction_points,
+                high_fidelity_samples=high_fidelity_samples,
+                collocated_training_points=collocated_training_points,
+            )
+            return active_model
+
         training_points = self.build_training_points(
             request=request,
             low_fidelity_polar=low_fidelity_polar,
@@ -545,6 +653,26 @@ class CorrectionModelService:
             request=request,
             low_fidelity_polar=low_fidelity_polar,
         )
+        if hasattr(model, "predict_batch"):
+            prediction_batch = model.predict_batch(prediction_points)
+            corrected_points = [
+                CorrectedPolarPoint(
+                    condition=prediction_point.condition,
+                    corrected_coefficients=prediction.mean_coefficients,
+                    uncertainty=prediction.uncertainty,
+                )
+                for prediction_point, prediction in zip(
+                    prediction_points,
+                    prediction_batch.points,
+                    strict=True,
+                )
+            ]
+            return CorrectedPolarCurve(
+                points=corrected_points,
+                model_name=prediction_batch.model_name,
+                training_anchor_count=prediction_batch.training_sample_count,
+            )
+
         corrected_coefficients = model.predict(prediction_points)
         uncertainties = model.predict_std(prediction_points)
         corrected_points = [

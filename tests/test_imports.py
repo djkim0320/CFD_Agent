@@ -17,6 +17,7 @@ MODULES = [
     "cfd_agent.domain.models",
     "cfd_agent.fusion",
     "cfd_agent.fusion.correction",
+    "cfd_agent.fusion.foundations",
     "cfd_agent.fusion.models",
     "cfd_agent.fusion.surrogate",
     "cfd_agent.high_fidelity",
@@ -86,3 +87,19 @@ class ImportSmokeTests(unittest.TestCase):
         self.assertIs(verification.VerificationWorkflow, verification.RuntimeVerificationWorkflow)
         self.assertIsNotNone(verification.AssessmentVerificationService)
         self.assertIs(verification.AssessmentVerificationService, compatibility.VerificationService)
+        self.assertIsNotNone(verification.FidelityIndicatorRouter)
+        self.assertIsNotNone(verification.DiscrepancyFidelityIndicatorService)
+        self.assertIsNotNone(verification.DynamicFidelityIndicatorConfig)
+
+    def test_fusion_package_exports_foundation_surfaces(self) -> None:
+        """Fusion package should export the new shared variable-fidelity foundations."""
+        fusion = importlib.import_module("cfd_agent.fusion")
+
+        self.assertIsNotNone(fusion.TrendAdequacyAssessor)
+        self.assertIsNotNone(fusion.TrendAdequacyAssessment)
+        self.assertIsNotNone(fusion.CCFTracker)
+        self.assertIsNotNone(fusion.CCFTrackingConfig)
+        self.assertIsNotNone(fusion.augment_samples_for_coverage)
+        self.assertIsNotNone(fusion.VFKrigingREIModel)
+        self.assertIsNotNone(fusion.IntegratedStackedVariableFidelitySurrogate)
+        self.assertIsNotNone(fusion.AdditiveBridgeDiscrepancyModel)

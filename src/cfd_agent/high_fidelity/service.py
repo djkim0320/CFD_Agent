@@ -7,6 +7,7 @@ from typing import Any, Sequence
 
 from cfd_agent.domain import (
     AdaptiveAnchorCandidate,
+    AerodynamicCoefficients,
     AnalysisRequest,
     ExperimentState,
     ExperimentStatus,
@@ -15,8 +16,13 @@ from cfd_agent.domain import (
     SolverRunMetadata,
     SolverRunStatus,
 )
+from cfd_agent.fusion import (
+    CorrectionPredictionPoint,
+    augment_samples_for_coverage,
+)
 from cfd_agent.high_fidelity.backends import HighFidelityExecutionBackend
 from cfd_agent.high_fidelity.models import (
+    BatchInfillStrategy,
     BatchInfillSelectionConfig,
     BatchInfillSelectionResult,
     HighFidelityExecutionConfig,
@@ -237,54 +243,21 @@ class BatchInfillSelector:
         """Return a diverse batch of new HF anchor requests from ranked candidates."""
         occupied = [round(value, 8) for value in (occupied_aoa_deg or [])]
         normalized_candidates = self._normalize_candidates(ranked_candidates)
-        remaining = list(normalized_candidates)
-        selected: list[dict[str, Any]] = []
-        seen_objective_labels: set[str] = set()
-        notes: list[str] = []
-        skipped_aoa_deg: list[float] = []
-
-        while len(selected) < batch_size and remaining:
-            strict_eligible = [
-                candidate
-                for candidate in remaining
-                if self._is_spacing_eligible(
-                    aoa_deg=candidate["aoa_deg"],
-                    occupied_aoa_deg=occupied,
-                    selected_aoa_deg=[item["aoa_deg"] for item in selected],
-                    min_spacing_deg=self._config.min_spacing_deg,
-                )
-            ]
-            eligible = strict_eligible
-            if not eligible and self._config.allow_spacing_relaxation:
-                eligible = [
-                    candidate
-                    for candidate in remaining
-                    if round(candidate["aoa_deg"], 8) not in occupied
-                    and all(round(candidate["aoa_deg"], 8) != round(item["aoa_deg"], 8) for item in selected)
-                ]
-                if eligible and "Relaxed spacing constraints to fill the requested infill batch." not in notes:
-                    notes.append("Relaxed spacing constraints to fill the requested infill batch.")
-            if not eligible:
-                break
-
-            best_candidate = max(
-                eligible,
-                key=lambda candidate: self._selection_utility(
-                    candidate=candidate,
-                    occupied_aoa_deg=occupied,
-                    selected_aoa_deg=[item["aoa_deg"] for item in selected],
-                    seen_objective_labels=seen_objective_labels,
-                ),
+        if self._config.strategy == BatchInfillStrategy.GREEDY_LEGACY_V1:
+            selected, remaining, notes = self._select_greedy_batch(
+                normalized_candidates=normalized_candidates,
+                batch_size=batch_size,
+                occupied_aoa_deg=occupied,
             )
-            selected.append(best_candidate)
-            seen_objective_labels.update(best_candidate["objective_labels"])
-            remaining = [
-                candidate
-                for candidate in remaining
-                if round(candidate["aoa_deg"], 8) != round(best_candidate["aoa_deg"], 8)
-            ]
+        else:
+            selected, remaining, notes = self._select_hybrid_batch(
+                request=request,
+                normalized_candidates=normalized_candidates,
+                batch_size=batch_size,
+                occupied_aoa_deg=occupied,
+            )
 
-        skipped_aoa_deg.extend(candidate["aoa_deg"] for candidate in remaining)
+        skipped_aoa_deg = [candidate["aoa_deg"] for candidate in remaining]
         selected_anchor_requests = [
             HFAnchorRequest(
                 analysis_id=analysis_id,
@@ -293,13 +266,14 @@ class BatchInfillSelector:
                 selection_score=candidate["total_score"],
                 selection_rationale=list(candidate["rationale"] or ["adaptive_priority"]),
                 source_policy_name=candidate["source_policy_name"],
+                source_infill_strategy=self._config.strategy.value,
                 selection_reason=candidate["selection_reason"],
             )
             for candidate in selected
         ]
         if selected_anchor_requests:
             notes.append(
-                f"Selected {len(selected_anchor_requests)} adaptive HF anchors with diversity-aware infill."
+                f"Selected {len(selected_anchor_requests)} adaptive HF anchors with {self._config.strategy.value}."
             )
         return BatchInfillSelectionResult(
             analysis_id=analysis_id,
@@ -307,6 +281,385 @@ class BatchInfillSelector:
             selected_anchor_requests=selected_anchor_requests,
             skipped_candidate_aoa_deg=sorted({round(value, 8) for value in skipped_aoa_deg}),
             selection_notes=notes,
+        )
+
+    def _select_hybrid_batch(
+        self,
+        *,
+        request: AnalysisRequest,
+        normalized_candidates: Sequence[dict[str, Any]],
+        batch_size: int,
+        occupied_aoa_deg: Sequence[float],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+        """Select the default hybrid 3-point batch with augmentation-backed diversity."""
+        remaining = list(normalized_candidates)
+        selected: list[dict[str, Any]] = []
+        notes = [
+            "Hybrid adaptive infill uses uncertainty, objective proxy, and DFI-risk regime-critical roles."
+        ]
+        role_plan = [
+            ("maximum_uncertainty", self._uncertainty_priority),
+            ("maximum_ei_or_predicted_minimum", self._objective_priority),
+            ("highest_dfi_risk_regime_critical", self._regime_priority),
+        ]
+
+        for role_name, priority_fn in role_plan[: max(batch_size, 0)]:
+            eligible, role_notes = self._eligible_candidates(
+                remaining=remaining,
+                occupied_aoa_deg=occupied_aoa_deg,
+                selected=selected,
+            )
+            notes.extend(role_notes)
+            if not eligible:
+                break
+            role_candidates = self._role_candidate_pool(
+                role_name=role_name,
+                eligible_candidates=eligible,
+            )
+            shortlist = sorted(
+                role_candidates,
+                key=lambda candidate: priority_fn(
+                    candidate=candidate,
+                    seen_objective_labels=self._seen_objective_labels(selected),
+                ),
+                reverse=True,
+            )[: self._config.hybrid_role_shortlist_size]
+            chosen = self._choose_with_augmentation(
+                request=request,
+                candidate_pool=shortlist,
+                occupied_aoa_deg=occupied_aoa_deg,
+                selected=selected,
+            )
+            if chosen is None:
+                continue
+            selected.append(self._annotate_hybrid_candidate(chosen, role_name=role_name))
+            remaining = self._remove_candidate(remaining, aoa_deg=chosen["aoa_deg"])
+
+        if len(selected) < batch_size and remaining:
+            greedy_selected, remaining, greedy_notes = self._select_greedy_batch(
+                normalized_candidates=remaining,
+                batch_size=batch_size - len(selected),
+                occupied_aoa_deg=[*occupied_aoa_deg, *(item["aoa_deg"] for item in selected)],
+                preselected=selected,
+            )
+            selected = greedy_selected
+            notes.extend(greedy_notes)
+
+        return selected, remaining, notes
+
+    def _role_candidate_pool(
+        self,
+        *,
+        role_name: str,
+        eligible_candidates: Sequence[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Restrict hybrid role selection to candidates with matching evidence when available."""
+        if role_name == "maximum_ei_or_predicted_minimum":
+            objective_candidates = [
+                candidate
+                for candidate in eligible_candidates
+                if candidate["expected_improvement_score"] is not None
+                or candidate["predicted_objective_value"] is not None
+            ]
+            if objective_candidates:
+                return objective_candidates
+        if role_name == "highest_dfi_risk_regime_critical":
+            regime_candidates = [
+                candidate for candidate in eligible_candidates if self._is_regime_critical(candidate)
+            ]
+            if regime_candidates:
+                return regime_candidates
+        return list(eligible_candidates)
+
+    def _select_greedy_batch(
+        self,
+        *,
+        normalized_candidates: Sequence[dict[str, Any]],
+        batch_size: int,
+        occupied_aoa_deg: Sequence[float],
+        preselected: Sequence[dict[str, Any]] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+        """Return the legacy greedy diversity-aware batch for benchmarking and fallback."""
+        remaining = list(normalized_candidates)
+        selected: list[dict[str, Any]] = list(preselected or [])
+        seen_objective_labels = self._seen_objective_labels(selected)
+        notes: list[str] = []
+
+        while len(selected) < batch_size + len(list(preselected or [])) and remaining:
+            eligible, eligibility_notes = self._eligible_candidates(
+                remaining=remaining,
+                occupied_aoa_deg=occupied_aoa_deg,
+                selected=selected,
+            )
+            notes.extend(eligibility_notes)
+            if not eligible:
+                break
+
+            best_candidate = max(
+                eligible,
+                key=lambda candidate: self._selection_utility(
+                    candidate=candidate,
+                    occupied_aoa_deg=occupied_aoa_deg,
+                    selected_aoa_deg=[item["aoa_deg"] for item in selected],
+                    seen_objective_labels=seen_objective_labels,
+                ),
+            )
+            selected.append(best_candidate)
+            seen_objective_labels.update(best_candidate["objective_labels"])
+            remaining = self._remove_candidate(remaining, aoa_deg=best_candidate["aoa_deg"])
+
+        if self._config.strategy == BatchInfillStrategy.GREEDY_LEGACY_V1:
+            notes.append("Using greedy legacy adaptive infill for benchmarking.")
+        return selected, remaining, notes
+
+    def _eligible_candidates(
+        self,
+        *,
+        remaining: Sequence[dict[str, Any]],
+        occupied_aoa_deg: Sequence[float],
+        selected: Sequence[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Return spacing-eligible candidates, with optional relaxed fallback notes."""
+        notes: list[str] = []
+        strict_eligible = [
+            candidate
+            for candidate in remaining
+            if self._is_spacing_eligible(
+                aoa_deg=candidate["aoa_deg"],
+                occupied_aoa_deg=occupied_aoa_deg,
+                selected_aoa_deg=[item["aoa_deg"] for item in selected],
+                min_spacing_deg=self._config.min_spacing_deg,
+            )
+        ]
+        if strict_eligible:
+            return strict_eligible, notes
+        if not self._config.allow_spacing_relaxation:
+            return [], notes
+
+        relaxed = [
+            candidate
+            for candidate in remaining
+            if round(candidate["aoa_deg"], 8) not in {round(value, 8) for value in occupied_aoa_deg}
+            and all(round(candidate["aoa_deg"], 8) != round(item["aoa_deg"], 8) for item in selected)
+        ]
+        if relaxed:
+            notes.append("Relaxed spacing constraints to fill the requested infill batch.")
+        return relaxed, notes
+
+    def _choose_with_augmentation(
+        self,
+        *,
+        request: AnalysisRequest,
+        candidate_pool: Sequence[dict[str, Any]],
+        occupied_aoa_deg: Sequence[float],
+        selected: Sequence[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Choose one candidate from a shortlist while preserving AoA coverage."""
+        if not candidate_pool:
+            return None
+        if len(candidate_pool) == 1:
+            return candidate_pool[0]
+        if not self._candidate_pool_is_clustered(candidate_pool):
+            return candidate_pool[0]
+
+        existing_samples = [
+            self._coverage_sample(
+                request=request,
+                aoa_deg=aoa_deg,
+            )
+            for aoa_deg in [*occupied_aoa_deg, *(candidate["aoa_deg"] for candidate in selected)]
+        ]
+        candidate_samples = [
+            self._coverage_sample(
+                request=request,
+                aoa_deg=candidate["aoa_deg"],
+            )
+            for candidate in candidate_pool
+        ]
+        augmented = augment_samples_for_coverage(
+            existing_samples,
+            candidate_samples,
+            additional_sample_count=1,
+            config=self._config.augmentation,
+        )
+        if not augmented:
+            return candidate_pool[0]
+        chosen_aoa_deg = round(augmented[0].condition.aoa_deg, 8)
+        return next(
+            (
+                candidate
+                for candidate in candidate_pool
+                if round(candidate["aoa_deg"], 8) == chosen_aoa_deg
+            ),
+            candidate_pool[0],
+        )
+
+    def _candidate_pool_is_clustered(
+        self,
+        candidate_pool: Sequence[dict[str, Any]],
+    ) -> bool:
+        """Return whether a shortlist is clustered enough to benefit from augmentation."""
+        aoa_values = [candidate["aoa_deg"] for candidate in candidate_pool]
+        for left_index, left_value in enumerate(aoa_values[:-1]):
+            for right_value in aoa_values[left_index + 1 :]:
+                if abs(left_value - right_value) < self._config.min_spacing_deg * 1.5:
+                    return True
+        return False
+
+    @staticmethod
+    def _coverage_sample(
+        *,
+        request: AnalysisRequest,
+        aoa_deg: float,
+    ) -> CorrectionPredictionPoint:
+        """Build the minimal coverage sample wrapper used by augmentation."""
+        return CorrectionPredictionPoint(
+            geometry=request.geometry,
+            condition=request.operating_point.model_copy(update={"aoa_deg": aoa_deg}),
+            low_fidelity_coefficients=AerodynamicCoefficients(cl=0.0, cd=0.0, cm=0.0),
+        )
+
+    @staticmethod
+    def _remove_candidate(
+        candidates: Sequence[dict[str, Any]],
+        *,
+        aoa_deg: float,
+    ) -> list[dict[str, Any]]:
+        """Drop the selected AoA from the remaining pool."""
+        return [
+            candidate
+            for candidate in candidates
+            if round(candidate["aoa_deg"], 8) != round(aoa_deg, 8)
+        ]
+
+    @staticmethod
+    def _seen_objective_labels(selected: Sequence[dict[str, Any]]) -> set[str]:
+        """Return objective labels already covered by the current batch."""
+        seen: set[str] = set()
+        for candidate in selected:
+            seen.update(candidate["objective_labels"])
+        return seen
+
+    def _annotate_hybrid_candidate(
+        self,
+        candidate: dict[str, Any],
+        *,
+        role_name: str,
+    ) -> dict[str, Any]:
+        """Append hybrid role metadata without changing the public result schema."""
+        role_reason = {
+            "maximum_uncertainty": "selected as the maximum uncertainty infill point",
+            "maximum_ei_or_predicted_minimum": self._objective_role_rationale(candidate),
+            "highest_dfi_risk_regime_critical": self._regime_role_rationale(candidate),
+        }[role_name]
+        updated_rationale = [*candidate["rationale"], role_reason, f"source_infill_strategy={self._config.strategy.value}"]
+        return {
+            **candidate,
+            "rationale": updated_rationale,
+            "selection_reason": f"{self._config.strategy.value}:{role_name}; " + candidate["selection_reason"],
+        }
+
+    @staticmethod
+    def _objective_role_rationale(candidate: dict[str, Any]) -> str:
+        """Describe whether the objective role used EI, predicted minimum, or fallback priority."""
+        if candidate["expected_improvement_score"] is not None:
+            return "selected as the maximum expected-improvement infill point"
+        if candidate["predicted_objective_value"] is not None:
+            return "selected as the predicted-minimum infill point"
+        return "selected as the objective-proxy infill point using overall adaptive priority"
+
+    @staticmethod
+    def _regime_role_rationale(candidate: dict[str, Any]) -> str:
+        """Describe the regime-critical hybrid role or its multi-objective fallback."""
+        if BatchInfillSelector._is_regime_critical(candidate):
+            return "selected as the highest DFI-risk regime-critical infill point"
+        return "selected as the highest-risk fallback point preserving uncovered adaptive objectives"
+
+    @staticmethod
+    def _is_regime_critical(candidate: dict[str, Any]) -> bool:
+        """Return whether a candidate is explicitly regime-critical."""
+        if candidate["regime_score"] > 0.0:
+            return True
+        rationale_text = " ".join(candidate["rationale"]).lower()
+        return any(token in rationale_text for token in ("regime", "stall", "nonlinear", "transition"))
+
+    def _uncertainty_priority(
+        self,
+        *,
+        candidate: dict[str, Any],
+        seen_objective_labels: set[str],
+    ) -> tuple[float, ...]:
+        """Return the priority tuple for the uncertainty role."""
+        del seen_objective_labels
+        return (
+            candidate["uncertainty_score"],
+            candidate["total_score"],
+            candidate["regime_score"],
+            candidate["constraint_score"],
+            -candidate["source_rank"],
+            -abs(candidate["aoa_deg"]),
+            -candidate["aoa_deg"],
+        )
+
+    def _objective_priority(
+        self,
+        *,
+        candidate: dict[str, Any],
+        seen_objective_labels: set[str],
+    ) -> tuple[float, ...]:
+        """Return the priority tuple for EI or predicted-minimum objective picks."""
+        has_new_objective_label = any(
+            label not in seen_objective_labels for label in candidate["objective_labels"]
+        )
+        expected_improvement = (
+            candidate["expected_improvement_score"]
+            if candidate["expected_improvement_score"] is not None
+            else float("-inf")
+        )
+        predicted_minimum = (
+            -candidate["predicted_objective_value"]
+            if candidate["predicted_objective_value"] is not None
+            else float("-inf")
+        )
+        fallback_priority = (
+            candidate["total_score"]
+            + 0.35 * candidate["estimated_discrepancy_score"]
+            + 0.05 * candidate["constraint_score"]
+        )
+        return (
+            1.0 if candidate["expected_improvement_score"] is not None else 0.0,
+            expected_improvement,
+            1.0 if candidate["predicted_objective_value"] is not None else 0.0,
+            predicted_minimum,
+            candidate["estimated_discrepancy_score"],
+            fallback_priority,
+            1.0 if has_new_objective_label else 0.0,
+            -candidate["source_rank"],
+            -abs(candidate["aoa_deg"]),
+            -candidate["aoa_deg"],
+        )
+
+    def _regime_priority(
+        self,
+        *,
+        candidate: dict[str, Any],
+        seen_objective_labels: set[str],
+    ) -> tuple[float, ...]:
+        """Return the priority tuple for the DFI-risk regime-critical role."""
+        has_new_objective_label = any(
+            label not in seen_objective_labels for label in candidate["objective_labels"]
+        )
+        return (
+            1.0 if self._is_regime_critical(candidate) else 0.0,
+            candidate["regime_score"],
+            1.0 if has_new_objective_label else 0.0,
+            candidate["constraint_score"],
+            candidate["total_score"],
+            candidate["estimated_discrepancy_score"],
+            candidate["uncertainty_score"],
+            -candidate["source_rank"],
+            -abs(candidate["aoa_deg"]),
+            -candidate["aoa_deg"],
         )
 
     def _normalize_candidates(self, ranked_candidates: Sequence[Any]) -> list[dict[str, Any]]:
@@ -317,21 +670,29 @@ class BatchInfillSelector:
                 aoa_deg = float(candidate.candidate.condition.aoa_deg)
                 total_score = float(getattr(candidate, "total_score"))
                 rationale = list(getattr(candidate, "rationale", []))
+                uncertainty_score = float(getattr(candidate, "uncertainty_score", 0.0))
+                discrepancy_score = float(getattr(candidate, "estimated_discrepancy_score", 0.0))
+                regime_score = float(getattr(candidate, "regime_transition_score", 0.0))
+                constraint_score = float(getattr(candidate, "constraint_proximity_score", 0.0))
                 objective_labels = self._objective_labels_from_scores(
-                    uncertainty_score=float(getattr(candidate, "uncertainty_score", 0.0)),
-                    discrepancy_score=float(getattr(candidate, "estimated_discrepancy_score", 0.0)),
-                    regime_score=float(getattr(candidate, "regime_transition_score", 0.0)),
-                    constraint_score=float(getattr(candidate, "constraint_proximity_score", 0.0)),
+                    uncertainty_score=uncertainty_score,
+                    discrepancy_score=discrepancy_score,
+                    regime_score=regime_score,
+                    constraint_score=constraint_score,
                 )
             elif isinstance(candidate, AdaptiveAnchorCandidate):
                 aoa_deg = float(candidate.aoa_deg)
                 total_score = float(candidate.total_score)
                 rationale = list(candidate.reasons)
+                uncertainty_score = float(candidate.uncertainty_score)
+                discrepancy_score = float(candidate.estimated_discrepancy_score)
+                regime_score = float(candidate.regime_transition_score)
+                constraint_score = float(candidate.constraint_score)
                 objective_labels = self._objective_labels_from_scores(
-                    uncertainty_score=float(candidate.uncertainty_score),
-                    discrepancy_score=float(candidate.estimated_discrepancy_score),
-                    regime_score=float(candidate.regime_transition_score),
-                    constraint_score=float(candidate.constraint_score),
+                    uncertainty_score=uncertainty_score,
+                    discrepancy_score=discrepancy_score,
+                    regime_score=regime_score,
+                    constraint_score=constraint_score,
                 )
             else:
                 continue
@@ -343,6 +704,12 @@ class BatchInfillSelector:
                     "total_score": total_score,
                     "rationale": rationale,
                     "objective_labels": objective_labels,
+                    "uncertainty_score": uncertainty_score,
+                    "estimated_discrepancy_score": discrepancy_score,
+                    "regime_score": regime_score,
+                    "constraint_score": constraint_score,
+                    "expected_improvement_score": getattr(candidate, "expected_improvement_score", None),
+                    "predicted_objective_value": getattr(candidate, "predicted_objective_value", None),
                     "selection_reason": selection_reason,
                     "source_policy_name": "batch_infill_selector",
                     "source_rank": source_rank,

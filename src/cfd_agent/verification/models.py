@@ -61,6 +61,43 @@ class AdaptiveAnchorScoringConfig(BaseModel):
     active_constraint_aoa_deg: list[float] = Field(default_factory=list)
 
 
+class DFIIndicatorName(StrEnum):
+    """Named fidelity indicators used by the unified DFI router."""
+
+    D_DFI = "d_dfi"
+    B_DFI = "b_dfi"
+
+
+class DiscrepancyDFIConfig(BaseModel):
+    """Config for discrepancy-driven D-DFI when collocated discrepancy data exists."""
+
+    model_config = MODEL_CONFIG
+
+    epsilon: CoefficientThresholds = Field(
+        default_factory=lambda: CoefficientThresholds(cl=0.03, cd=0.005, cm=0.015)
+    )
+    hf_probability_threshold: float = Field(default=0.25, ge=0.0, le=1.0)
+    minimum_std: NonNegativeFloat = 1e-6
+
+
+class BoundaryDFIConfig(BaseModel):
+    """Config for boundary-style B-DFI when discrepancy collocation is unavailable."""
+
+    model_config = MODEL_CONFIG
+
+    score_epsilon: PositiveFloat = 1.0
+    hf_probability_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class DynamicFidelityIndicatorConfig(BaseModel):
+    """Top-level router config for D-DFI and B-DFI selection behavior."""
+
+    model_config = MODEL_CONFIG
+
+    d_dfi: DiscrepancyDFIConfig = Field(default_factory=DiscrepancyDFIConfig)
+    b_dfi: BoundaryDFIConfig = Field(default_factory=BoundaryDFIConfig)
+
+
 class CandidatePoint(BaseModel):
     """One HF-evaluable candidate with explainable scoring inputs."""
 
@@ -69,6 +106,8 @@ class CandidatePoint(BaseModel):
     condition: FlightCondition
     predictive_uncertainty: AerodynamicCoefficientUncertainty | None = None
     estimated_discrepancy: AerodynamicCoefficients | None = None
+    discrepancy_uncertainty: AerodynamicCoefficientUncertainty | None = None
+    collocated_discrepancy_sample_count: NonNegativeInt = 0
     regime_transition_importance: NonNegativeFloat = 0.0
     constraint_proximity: NonNegativeFloat = 0.0
     normalized_evaluation_cost: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -83,6 +122,10 @@ class AnchorSelectionDecision(BaseModel):
     candidate: CandidatePoint
     rank: PositiveInt | None = None
     selected: bool = False
+    indicator_name: DFIIndicatorName = DFIIndicatorName.B_DFI
+    indicator_probability: float = Field(default=0.0, ge=0.0, le=1.0)
+    indicator_probability_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    meets_indicator_threshold: bool = False
     total_score: NonNegativeFloat
     uncertainty_score: NonNegativeFloat = 0.0
     estimated_discrepancy_score: NonNegativeFloat = 0.0

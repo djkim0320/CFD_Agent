@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeFloat, NonNegativeInt, PositiveFloat
+from enum import StrEnum
 
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeFloat, NonNegativeInt, PositiveFloat, PositiveInt
+
+from cfd_agent.fusion import SampleAugmentationConfig
 from cfd_agent.domain import HFAnchorRequest
 
 
@@ -22,15 +25,25 @@ class InitialAnchorSelectionResult(BaseModel):
     selection_notes: list[str] = Field(default_factory=list)
 
 
+class BatchInfillStrategy(StrEnum):
+    """Supported adaptive HF infill strategies."""
+
+    HYBRID_3POINT_V1 = "hybrid_3point_v1"
+    GREEDY_LEGACY_V1 = "greedy_legacy_v1"
+
+
 class BatchInfillSelectionConfig(BaseModel):
     """Configurable diversity settings for adaptive HF batch selection."""
 
     model_config = MODEL_CONFIG
 
+    strategy: BatchInfillStrategy = BatchInfillStrategy.HYBRID_3POINT_V1
     min_spacing_deg: PositiveFloat = 2.0
     spacing_bonus_weight: NonNegativeFloat = 0.35
     objective_diversity_weight: NonNegativeFloat = 0.25
     allow_spacing_relaxation: bool = True
+    hybrid_role_shortlist_size: PositiveInt = 5
+    augmentation: SampleAugmentationConfig = Field(default_factory=SampleAugmentationConfig)
 
 
 class BatchInfillSelectionResult(BaseModel):

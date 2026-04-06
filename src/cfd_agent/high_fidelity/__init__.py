@@ -9,6 +9,7 @@ from cfd_agent.high_fidelity.backends import (
     build_high_fidelity_execution_backend,
 )
 from cfd_agent.high_fidelity.models import (
+    BatchInfillStrategy,
     BatchInfillSelectionConfig,
     BatchInfillSelectionResult,
     HighFidelityExecutionConfig,
@@ -25,6 +26,7 @@ from cfd_agent.high_fidelity.workflow import HighFidelityWorkflow
 
 __all__ = [
     "HighFidelityExecutionBackend",
+    "BatchInfillStrategy",
     "BatchInfillSelectionConfig",
     "BatchInfillSelectionResult",
     "BatchInfillSelector",

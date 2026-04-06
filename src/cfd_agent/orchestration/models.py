@@ -18,6 +18,7 @@ from cfd_agent.domain import (
     SurrogateOptimizationResult,
     VerificationReport,
 )
+from cfd_agent.fusion.models import CCFTrackingSnapshot, TrendAdequacyAssessment
 from cfd_agent.high_fidelity.models import (
     BatchInfillSelectionResult,
     HighFidelityExecutionReport,
@@ -28,6 +29,51 @@ from cfd_agent.verification.models import AdaptiveRefinementResult, AnchorSelect
 
 
 MODEL_CONFIG = ConfigDict(extra="forbid")
+
+
+class SurrogateStackSnapshot(BaseModel):
+    """Serializable surrogate-stack composition for one workflow iteration."""
+
+    model_config = MODEL_CONFIG
+
+    iteration_index: int = 0
+    model_name: str
+    backbone_model_name: str | None = None
+    backbone_training_sample_count: int = 0
+    bridge_model_name: str | None = None
+    bridge_training_sample_count: int = 0
+    bridge_enabled: bool = False
+    gradient_path_enabled: bool = False
+    conservative_mode: bool = False
+    metadata: dict[str, object] = Field(default_factory=dict)
+
+
+class DFIArtifactSnapshot(BaseModel):
+    """Serializable DFI scoring artifact bundle for one workflow iteration."""
+
+    model_config = MODEL_CONFIG
+
+    iteration_index: int = 0
+    candidate_count: int = 0
+    selected_count: int = 0
+    collocated_discrepancy_sample_count: int = 0
+    indicator_names: list[str] = Field(default_factory=list)
+    selected_indicator_names: list[str] = Field(default_factory=list)
+    selected_aoa_deg: list[float] = Field(default_factory=list)
+    conservative_mode: bool = False
+    rationale: list[str] = Field(default_factory=list)
+    ranked_decisions: list[AnchorSelectionDecision] = Field(default_factory=list)
+
+
+class InfillStrategySnapshot(BaseModel):
+    """Serializable adaptive infill strategy record for one iteration."""
+
+    model_config = MODEL_CONFIG
+
+    iteration_index: int = 0
+    strategy_name: str
+    selected_aoa_deg: list[float] = Field(default_factory=list)
+    selection_notes: list[str] = Field(default_factory=list)
 
 
 class RequirementParseSource(StrEnum):
@@ -139,10 +185,15 @@ class ExperimentWorkflowSnapshot(BaseModel):
     low_fidelity_result: LowFidelitySweepResult | None = None
     initial_anchor_selection: InitialAnchorSelectionResult | None = None
     optimization_result: SurrogateOptimizationResult | None = None
+    trend_adequacy_history: list[TrendAdequacyAssessment] = Field(default_factory=list)
+    surrogate_stack_history: list[SurrogateStackSnapshot] = Field(default_factory=list)
     ranked_candidate_decisions: list[AnchorSelectionDecision] = Field(default_factory=list)
+    dfi_artifact_history: list[DFIArtifactSnapshot] = Field(default_factory=list)
     batch_infill_selection: BatchInfillSelectionResult | None = None
+    infill_strategy_history: list[InfillStrategySnapshot] = Field(default_factory=list)
     pending_anchor_requests: list[HFAnchorRequest] = Field(default_factory=list)
     high_fidelity_execution_reports: list[HighFidelityExecutionReport] = Field(default_factory=list)
+    ccf_history: list[CCFTrackingSnapshot] = Field(default_factory=list)
     correction_model_metadata: dict[str, object] = Field(default_factory=dict)
     adaptive_refinement: AdaptiveRefinementResult | None = None
     final_report: ExperimentReportArtifact | None = None
@@ -172,13 +223,18 @@ class OrchestrationGraphState(BaseModel):
     low_fidelity_result: LowFidelitySweepResult | None = None
     initial_hf_selection: InitialAnchorSelectionResult | None = None
     optimization_result: SurrogateOptimizationResult | None = None
+    trend_adequacy_history: list[TrendAdequacyAssessment] = Field(default_factory=list)
+    surrogate_stack_history: list[SurrogateStackSnapshot] = Field(default_factory=list)
     ranked_candidate_decisions: list[AnchorSelectionDecision] = Field(default_factory=list)
+    dfi_artifact_history: list[DFIArtifactSnapshot] = Field(default_factory=list)
     batch_infill_selection: BatchInfillSelectionResult | None = None
+    infill_strategy_history: list[InfillStrategySnapshot] = Field(default_factory=list)
     pending_hf_anchor_requests: list[HFAnchorRequest] = Field(default_factory=list)
     high_fidelity_execution_reports: list[HighFidelityExecutionReport] = Field(default_factory=list)
     high_fidelity_anchor_results: list[HFAnchorResult] = Field(default_factory=list)
     corrected_polar: CorrectedPolarCurve | None = None
     correction_model_metadata: dict[str, object] | None = None
+    ccf_history: list[CCFTrackingSnapshot] = Field(default_factory=list)
     verification_report: VerificationReport | None = None
     adaptive_refinement: AdaptiveRefinementResult | None = None
     report_draft: ExperimentReportArtifact | None = None

@@ -14,7 +14,15 @@ from cfd_agent.domain import (
     SolverRunStatus,
     VerificationStatus,
 )
-from cfd_agent.fusion import CorrectionModelService, VariableFidelitySurrogate
+from cfd_agent.fusion import (
+    CCFComponents,
+    CCFTracker,
+    CorrectionModelService,
+    TrendAdequacyAssessment,
+    TrendAdequacyAssessor,
+    TrendAdequacyClass,
+    VariableFidelitySurrogate,
+)
 from cfd_agent.high_fidelity import (
     BatchInfillSelector,
     HighFidelityRunner,
@@ -22,11 +30,14 @@ from cfd_agent.high_fidelity import (
 )
 from cfd_agent.low_fidelity import LowFidelitySweepService
 from cfd_agent.orchestration.models import (
+    DFIArtifactSnapshot,
     ExperimentWorkflowInput,
     ExperimentWorkflowSnapshot,
+    InfillStrategySnapshot,
     OrchestrationGraphState,
     ReportGenerationRequest,
     RequirementParsingRequest,
+    SurrogateStackSnapshot,
     WorkflowPlanningRequest,
     WorkflowTraceEntry,
 )
@@ -64,6 +75,8 @@ class ExperimentWorkflowGraph:
         vf_surrogate_factory: Callable[[], VariableFidelitySurrogate],
         fidelity_indicator_service: DynamicFidelityIndicatorService,
         verification_service: RuntimeVerificationService,
+        trend_assessor: TrendAdequacyAssessor | None = None,
+        ccf_tracker: CCFTracker | None = None,
         request_validator: Callable[[AnalysisRequest], None] | None = None,
     ) -> None:
         self._repository = repository
@@ -79,6 +92,8 @@ class ExperimentWorkflowGraph:
         self._vf_surrogate_factory = vf_surrogate_factory
         self._fidelity_indicator_service = fidelity_indicator_service
         self._verification_service = verification_service
+        self._trend_assessor = trend_assessor or TrendAdequacyAssessor()
+        self._ccf_tracker = ccf_tracker or CCFTracker()
         self._request_validator = request_validator
 
     def invoke(self, workflow_input: ExperimentWorkflowInput) -> ExperimentWorkflowSnapshot:
@@ -86,24 +101,36 @@ class ExperimentWorkflowGraph:
         state = self._parse_spec(workflow_input)
 
         while state.current_node != "done":
-            if state.current_node == "build_fidelity_ladder":
-                state = self._build_fidelity_ladder(state)
-            elif state.current_node == "run_lf_sweep":
-                state = self._run_lf_sweep(state)
-            elif state.current_node == "detect_regimes":
-                state = self._detect_regimes(state)
-            elif state.current_node == "choose_initial_hf":
-                state = self._choose_initial_hf(state)
-            elif state.current_node == "run_hf":
-                state = self._run_hf(state)
+            if state.current_node == "initial_sampling":
+                state = self._initial_sampling(state)
+            elif state.current_node == "lf_sweep":
+                state = self._lf_sweep(state)
+            elif state.current_node == "initial_hf_seeds":
+                state = self._initial_hf_seeds(state)
+            elif state.current_node == "trend_assessment":
+                state = self._trend_assessment(state)
+            elif state.current_node == "build_vf_backbone":
+                state = self._build_vf_backbone(state)
+            elif state.current_node == "build_additive_bridge_if_possible":
+                state = self._build_additive_bridge_if_possible(state)
+            elif state.current_node == "optional_gradient_path":
+                state = self._optional_gradient_path(state)
+            elif state.current_node == "compute_dfi_surface":
+                state = self._compute_dfi_surface(state)
+            elif state.current_node == "choose_hybrid_infill_batch":
+                state = self._choose_hybrid_infill_batch(state)
+            elif state.current_node == "decide_lf_or_hf_per_candidate":
+                state = self._decide_lf_or_hf_per_candidate(state)
+            elif state.current_node == "update_surrogate_dfi_and_ccf":
+                state = self._update_surrogate_dfi_and_ccf(state)
             elif state.current_node == "fit_vf_surrogate":
-                state = self._fit_vf_surrogate(state)
+                state = self._build_vf_backbone(state)
             elif state.current_node == "optimize_surrogate":
                 state = self._optimize_surrogate(state)
             elif state.current_node == "score_candidates":
-                state = self._score_candidates(state)
+                state = self._compute_dfi_surface(state)
             elif state.current_node == "choose_batch_infill":
-                state = self._choose_batch_infill(state)
+                state = self._choose_hybrid_infill_batch(state)
             elif state.current_node == "verify":
                 state = self._verify(state)
             elif state.current_node == "finalize_report":
@@ -122,10 +149,15 @@ class ExperimentWorkflowGraph:
             low_fidelity_result=state.low_fidelity_result,
             initial_anchor_selection=state.initial_hf_selection,
             optimization_result=state.optimization_result,
+            trend_adequacy_history=state.trend_adequacy_history,
+            surrogate_stack_history=state.surrogate_stack_history,
             ranked_candidate_decisions=state.ranked_candidate_decisions,
+            dfi_artifact_history=state.dfi_artifact_history,
             batch_infill_selection=state.batch_infill_selection,
+            infill_strategy_history=state.infill_strategy_history,
             pending_anchor_requests=state.pending_hf_anchor_requests,
             high_fidelity_execution_reports=state.high_fidelity_execution_reports,
+            ccf_history=state.ccf_history,
             correction_model_metadata=state.correction_model_metadata or {},
             adaptive_refinement=state.adaptive_refinement,
             final_report=state.report_draft,
@@ -161,7 +193,7 @@ class ExperimentWorkflowGraph:
             parsed_requirement=parsing,
             workflow_plan=planning,
             experiment_state=experiment_state,
-            current_node="build_fidelity_ladder",
+            current_node="initial_sampling",
             trace=[
                 WorkflowTraceEntry(
                     node_name="parse_spec",
@@ -171,8 +203,8 @@ class ExperimentWorkflowGraph:
             ],
         )
 
-    def _build_fidelity_ladder(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
-        """Record the LF -> surrogate -> HF ladder used by the experiment."""
+    def _initial_sampling(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
+        """Record the initial LF -> surrogate -> HF ladder before any sampling runs."""
         surrogate = self._vf_surrogate_factory()
         fidelity_ladder = {
             "low_fidelity": {
@@ -191,12 +223,16 @@ class ExperimentWorkflowGraph:
             state.experiment_state.model_copy(
                 deep=True,
                 update={
-                    "current_stage": "build_fidelity_ladder",
+                    "current_stage": "initial_sampling",
                     "updated_at": datetime.now(timezone.utc),
                     "notes": [
                         *state.experiment_state.notes,
                         f"Fidelity ladder: {state.request.lf_solver.adapter_name} -> {surrogate.model_name} -> {state.request.hf_solver.adapter_name}.",
                     ],
+                    "workflow_metadata": self._with_workflow_metadata(
+                        state.experiment_state.workflow_metadata,
+                        fidelity_ladder=fidelity_ladder,
+                    ),
                 },
             )
         )
@@ -205,23 +241,23 @@ class ExperimentWorkflowGraph:
             update={
                 "experiment_state": persisted_state,
                 "fidelity_ladder": fidelity_ladder,
-                "current_node": "run_lf_sweep",
+                "current_node": "lf_sweep",
                 "trace": self._append_trace(
                     state.trace,
-                    node_name="build_fidelity_ladder",
-                    message="Built the variable-fidelity ladder for the experiment.",
+                    node_name="initial_sampling",
+                    message="Initialized the blended variable-fidelity workflow and recorded the fidelity ladder.",
                 ),
             },
         )
 
-    def _run_lf_sweep(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
+    def _lf_sweep(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
         """Run the low-fidelity AoA sweep."""
         low_fidelity_result = self._low_fidelity_service.run(state.analysis_id, state.request)
         persisted_state = self._repository.save(
             state.experiment_state.model_copy(
                 deep=True,
                 update={
-                    "current_stage": "run_lf_sweep",
+                    "current_stage": "lf_sweep",
                     "updated_at": datetime.now(timezone.utc),
                     "low_fidelity_polar": low_fidelity_result.raw_polar_curve,
                     "notes": [
@@ -236,108 +272,46 @@ class ExperimentWorkflowGraph:
             update={
                 "experiment_state": persisted_state,
                 "low_fidelity_result": low_fidelity_result,
-                "current_node": "detect_regimes",
+                "current_node": "initial_hf_seeds",
                 "trace": self._append_trace(
                     state.trace,
-                    node_name="run_lf_sweep",
+                    node_name="lf_sweep",
                     message="Completed the low-fidelity sweep across the requested AoA grid.",
                 ),
             },
         )
 
-    def _detect_regimes(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
-        """Record LF regime annotations already computed by the LF pipeline."""
+    def _initial_hf_seeds(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
+        """Select and execute the initial or loop-carried HF seed batch."""
         low_fidelity_result = state.low_fidelity_result
         if low_fidelity_result is None:
-            msg = "low_fidelity_result is required before detect_regimes"
+            msg = "low_fidelity_result is required before initial_hf_seeds"
             raise RuntimeError(msg)
 
         summary = low_fidelity_result.regime_summary
-        persisted_state = self._repository.save(
-            state.experiment_state.model_copy(
-                deep=True,
-                update={
-                    "current_stage": "detect_regimes",
-                    "updated_at": datetime.now(timezone.utc),
-                    "notes": [
-                        *state.experiment_state.notes,
-                        (
-                            f"Detected LF regimes across {summary.linear_region_start_aoa_deg:g} to "
-                            f"{summary.linear_region_end_aoa_deg:g} deg with "
-                            f"{len(summary.nonlinear_onset_candidates_aoa_deg)} nonlinear and "
-                            f"{len(summary.stall_onset_candidates_aoa_deg)} stall candidates."
-                        ),
-                    ],
-                },
-            )
-        )
-        return state.model_copy(
-            deep=True,
-            update={
-                "experiment_state": persisted_state,
-                "current_node": "choose_initial_hf",
-                "trace": self._append_trace(
-                    state.trace,
-                    node_name="detect_regimes",
-                    message="Recorded LF regime annotations and adaptive candidate regions.",
-                ),
-            },
-        )
-
-    def _choose_initial_hf(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
-        """Choose the deterministic initial HF anchors."""
-        low_fidelity_result = state.low_fidelity_result
-        if low_fidelity_result is None:
-            msg = "low_fidelity_result is required before choose_initial_hf"
-            raise RuntimeError(msg)
-
-        selection = self._high_fidelity_selector.select(
-            state.analysis_id,
-            state.request,
-            low_fidelity_result,
-        )
-        persisted_state = self._repository.save(
-            state.experiment_state.model_copy(
-                deep=True,
-                update={
-                    "current_stage": "choose_initial_hf",
-                    "updated_at": datetime.now(timezone.utc),
-                    "notes": [
-                        *state.experiment_state.notes,
-                        *selection.selection_notes,
-                    ],
-                },
-            )
-        )
-        return state.model_copy(
-            deep=True,
-            update={
-                "experiment_state": persisted_state,
-                "initial_hf_selection": selection,
-                "pending_hf_anchor_requests": list(selection.selected_anchor_requests),
-                "current_node": "run_hf",
-                "trace": self._append_trace(
-                    state.trace,
-                    node_name="choose_initial_hf",
-                    message=f"Selected {len(selection.selected_anchor_requests)} initial HF anchors.",
-                ),
-            },
-        )
-
-    def _run_hf(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
-        """Run the current pending HF anchor batch."""
+        selection = state.initial_hf_selection
         pending_anchor_requests = list(state.pending_hf_anchor_requests)
         if not pending_anchor_requests:
-            msg = "pending_hf_anchor_requests is required before run_hf"
+            selection = self._high_fidelity_selector.select(
+                state.analysis_id,
+                state.request,
+                low_fidelity_result,
+            )
+            pending_anchor_requests = list(selection.selected_anchor_requests)
+
+        if not pending_anchor_requests:
+            msg = "initial_hf_seeds requires at least one pending HF anchor request"
             raise RuntimeError(msg)
 
         selection_notes = self._selection_notes_for_pending_batch(state)
+        if selection is not None and not selection_notes:
+            selection_notes = list(selection.selection_notes)
         persisted_state, execution_report = self._high_fidelity_runner.run_anchor_batch(
             state=state.experiment_state,
             anchor_requests=pending_anchor_requests,
             selection_notes=selection_notes,
-            success_stage="run_hf",
-            failure_stage="run_hf",
+            success_stage="initial_hf_seeds",
+            failure_stage="initial_hf_seeds",
         )
         max_batch_iteration = max(
             (anchor_request.iteration_index for anchor_request in pending_anchor_requests),
@@ -345,7 +319,7 @@ class ExperimentWorkflowGraph:
         )
         if (
             persisted_state.current_iteration != max_batch_iteration
-            or persisted_state.current_stage != "run_hf"
+            or persisted_state.current_stage != "initial_hf_seeds"
         ):
             persisted_state = self._repository.save(
                 persisted_state.model_copy(
@@ -355,17 +329,27 @@ class ExperimentWorkflowGraph:
                             persisted_state.current_iteration,
                             max_batch_iteration,
                         ),
-                        "current_stage": "run_hf",
+                        "current_stage": "initial_hf_seeds",
                         "updated_at": datetime.now(timezone.utc),
+                        "notes": [
+                            *persisted_state.notes,
+                            (
+                                f"Detected LF regimes across {summary.linear_region_start_aoa_deg:g} to "
+                                f"{summary.linear_region_end_aoa_deg:g} deg with "
+                                f"{len(summary.nonlinear_onset_candidates_aoa_deg)} nonlinear and "
+                                f"{len(summary.stall_onset_candidates_aoa_deg)} stall candidates."
+                            ),
+                        ],
                     },
                 )
             )
 
-        next_node = "finalize_report" if persisted_state.status == ExperimentStatus.FAILED else "fit_vf_surrogate"
+        next_node = "finalize_report" if persisted_state.status == ExperimentStatus.FAILED else "trend_assessment"
         return state.model_copy(
             deep=True,
             update={
                 "experiment_state": persisted_state,
+                "initial_hf_selection": selection,
                 "pending_hf_anchor_requests": [],
                 "high_fidelity_anchor_results": list(persisted_state.high_fidelity_anchor_results),
                 "high_fidelity_execution_reports": [
@@ -375,9 +359,9 @@ class ExperimentWorkflowGraph:
                 "current_node": next_node,
                 "trace": self._append_trace(
                     state.trace,
-                    node_name="run_hf",
+                    node_name="initial_hf_seeds",
                     message=(
-                        f"Executed HF batch for {execution_report.requested_anchor_count} anchors; "
+                        f"Executed the HF seed batch for {execution_report.requested_anchor_count} anchors; "
                         f"{execution_report.completed_anchor_count} completed and "
                         f"{execution_report.failed_anchor_count} failed."
                     ),
@@ -385,11 +369,57 @@ class ExperimentWorkflowGraph:
             },
         )
 
-    def _fit_vf_surrogate(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
-        """Fit the variable-fidelity surrogate and predict the corrected polar."""
+    def _trend_assessment(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
+        """Assess LF/HF trend adequacy before building the surrogate stack."""
         low_fidelity_result = state.low_fidelity_result
         if low_fidelity_result is None:
-            msg = "low_fidelity_result is required before fit_vf_surrogate"
+            msg = "low_fidelity_result is required before trend_assessment"
+            raise RuntimeError(msg)
+
+        assessment = self._assess_trend_adequacy(
+            request=state.request,
+            low_fidelity_result=low_fidelity_result,
+            high_fidelity_anchor_results=state.experiment_state.high_fidelity_anchor_results,
+        )
+        trend_history = [*state.trend_adequacy_history, assessment]
+        persisted_state = self._repository.save(
+            state.experiment_state.model_copy(
+                deep=True,
+                update={
+                    "current_stage": "trend_assessment",
+                    "updated_at": datetime.now(timezone.utc),
+                    "notes": [
+                        *state.experiment_state.notes,
+                        assessment.summary or "Trend adequacy assessment completed.",
+                    ],
+                    "workflow_metadata": self._with_workflow_metadata(
+                        state.experiment_state.workflow_metadata,
+                        trend_adequacy_history=[
+                            item.model_dump(mode="json") for item in trend_history
+                        ],
+                    ),
+                },
+            )
+        )
+        return state.model_copy(
+            deep=True,
+            update={
+                "experiment_state": persisted_state,
+                "trend_adequacy_history": trend_history,
+                "current_node": "build_vf_backbone",
+                "trace": self._append_trace(
+                    state.trace,
+                    node_name="trend_assessment",
+                    message=assessment.summary or "Trend adequacy assessment completed.",
+                ),
+            },
+        )
+
+    def _build_vf_backbone(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
+        """Fit the blended VF backbone and update the corrected surrogate state."""
+        low_fidelity_result = state.low_fidelity_result
+        if low_fidelity_result is None:
+            msg = "low_fidelity_result is required before build_vf_backbone"
             raise RuntimeError(msg)
         surrogate = self._vf_surrogate_factory()
         model, corrected_polar = self._correction_service.fit_and_predict(
@@ -399,13 +429,20 @@ class ExperimentWorkflowGraph:
             model=surrogate,
         )
         correction_metadata = model.serialize_metadata()
+        optimization_result = self._surrogate_optimization_service.optimize(
+            request=state.request,
+            corrected_polar=corrected_polar,
+            iteration_index=state.experiment_state.current_iteration,
+            previous_result=state.experiment_state.optimization_result,
+        )
         persisted_state = self._repository.save(
             state.experiment_state.model_copy(
                 deep=True,
                 update={
-                    "current_stage": "fit_vf_surrogate",
+                    "current_stage": "build_vf_backbone",
                     "updated_at": datetime.now(timezone.utc),
                     "corrected_polar": corrected_polar,
+                    "optimization_result": optimization_result,
                     "notes": [
                         *state.experiment_state.notes,
                         (
@@ -421,33 +458,29 @@ class ExperimentWorkflowGraph:
             update={
                 "experiment_state": persisted_state,
                 "corrected_polar": corrected_polar,
+                "optimization_result": optimization_result,
                 "correction_model_metadata": correction_metadata,
-                "current_node": "optimize_surrogate",
+                "current_node": "build_additive_bridge_if_possible",
                 "trace": self._append_trace(
                     state.trace,
-                    node_name="fit_vf_surrogate",
-                    message="Fit the variable-fidelity surrogate and predicted the corrected polar.",
+                    node_name="build_vf_backbone",
+                    message="Built the global variable-fidelity backbone and updated the corrected surrogate.",
                 ),
             },
         )
 
     def _optimize_surrogate(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
-        """Optimize the current corrected surrogate before deciding on new HF truth updates."""
+        """Backward-compatible alias for older graph plans with a separate optimize node."""
         corrected_polar = state.corrected_polar
         if corrected_polar is None:
             msg = "corrected_polar is required before optimize_surrogate"
             raise RuntimeError(msg)
 
-        optimization_result = self._surrogate_optimization_service.optimize(
+        optimization_result = state.optimization_result or self._surrogate_optimization_service.optimize(
             request=state.request,
             corrected_polar=corrected_polar,
             iteration_index=state.experiment_state.current_iteration,
             previous_result=state.experiment_state.optimization_result,
-        )
-        summary = (
-            optimization_result.history[-1].summary
-            if optimization_result.history
-            else "No surrogate optimization objective configured."
         )
         persisted_state = self._repository.save(
             state.experiment_state.model_copy(
@@ -458,7 +491,7 @@ class ExperimentWorkflowGraph:
                     "optimization_result": optimization_result,
                     "notes": [
                         *state.experiment_state.notes,
-                        summary,
+                        "Surrogate optimization already completed; advancing to DFI surface scoring.",
                     ],
                 },
             )
@@ -468,40 +501,188 @@ class ExperimentWorkflowGraph:
             update={
                 "experiment_state": persisted_state,
                 "optimization_result": optimization_result,
-                "current_node": "score_candidates",
+                "current_node": "compute_dfi_surface",
                 "trace": self._append_trace(
                     state.trace,
                     node_name="optimize_surrogate",
-                    message=summary,
+                    message="Reused the surrogate optimization result and advanced to DFI scoring.",
                 ),
             },
         )
 
-    def _score_candidates(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
-        """Score adaptive HF candidates using the DFI-style policy layer."""
-        low_fidelity_result = state.low_fidelity_result
-        corrected_polar = state.corrected_polar
-        if low_fidelity_result is None or corrected_polar is None:
-            msg = "low_fidelity_result and corrected_polar are required before score_candidates"
-            raise RuntimeError(msg)
-
-        ranked_candidates = self._fidelity_indicator_service.rank_candidates(
-            request=state.request,
-            low_fidelity_result=low_fidelity_result,
-            corrected_polar=corrected_polar,
-            occupied_aoa_deg=self._occupied_hf_anchor_aoa_deg(state.experiment_state),
-            selection_limit=self._remaining_hf_budget(state.experiment_state),
+    def _build_additive_bridge_if_possible(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
+        """Record whether the local additive bridge is active in the current surrogate stack."""
+        correction_metadata = state.correction_model_metadata or {}
+        bridge_metadata = (
+            correction_metadata.get("bridge", {})
+            if isinstance(correction_metadata.get("bridge", {}), dict)
+            else {}
         )
+        backbone_metadata = (
+            correction_metadata.get("backbone", {})
+            if isinstance(correction_metadata.get("backbone", {}), dict)
+            else {}
+        )
+        latest_trend = state.trend_adequacy_history[-1] if state.trend_adequacy_history else None
+        bridge_training_count = int(correction_metadata.get("bridge_training_sample_count", 0) or 0)
+        stack_snapshot = SurrogateStackSnapshot(
+            iteration_index=state.experiment_state.current_iteration,
+            model_name=str(correction_metadata.get("model_name", state.corrected_polar.model_name if state.corrected_polar else "unknown")),
+            backbone_model_name=str(backbone_metadata.get("model_name", "")) or None,
+            backbone_training_sample_count=int(backbone_metadata.get("training_sample_count", correction_metadata.get("training_sample_count", 0)) or 0),
+            bridge_model_name=str(bridge_metadata.get("model_name", "")) or None,
+            bridge_training_sample_count=bridge_training_count,
+            bridge_enabled=bool(bridge_training_count > 0 or bridge_metadata.get("enabled", False)),
+            gradient_path_enabled=False,
+            conservative_mode=bool(latest_trend and latest_trend.classification == TrendAdequacyClass.POOR),
+            metadata=correction_metadata,
+        )
+        stack_history = [*state.surrogate_stack_history, stack_snapshot]
         persisted_state = self._repository.save(
             state.experiment_state.model_copy(
                 deep=True,
                 update={
-                    "current_stage": "score_candidates",
+                    "current_stage": "build_additive_bridge_if_possible",
                     "updated_at": datetime.now(timezone.utc),
                     "notes": [
                         *state.experiment_state.notes,
-                        f"Scored {len(ranked_candidates)} adaptive HF candidates.",
+                        (
+                            "Enabled additive bridge discrepancy layer."
+                            if stack_snapshot.bridge_enabled
+                            else "No collocated discrepancy anchors were available; additive bridge remains disabled."
+                        ),
                     ],
+                    "workflow_metadata": self._with_workflow_metadata(
+                        state.experiment_state.workflow_metadata,
+                        surrogate_stack_history=[
+                            item.model_dump(mode="json") for item in stack_history
+                        ],
+                    ),
+                },
+            )
+        )
+        return state.model_copy(
+            deep=True,
+            update={
+                "experiment_state": persisted_state,
+                "surrogate_stack_history": stack_history,
+                "current_node": "optional_gradient_path",
+                "trace": self._append_trace(
+                    state.trace,
+                    node_name="build_additive_bridge_if_possible",
+                    message=(
+                        "Recorded additive bridge activation for the current surrogate stack."
+                    ),
+                ),
+            },
+        )
+
+    def _optional_gradient_path(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
+        """Persist the current gradient-path status for the blended workflow."""
+        stack_history = list(state.surrogate_stack_history)
+        if stack_history:
+            latest_stack = stack_history[-1].model_copy(update={"gradient_path_enabled": False})
+            stack_history[-1] = latest_stack
+        persisted_state = self._repository.save(
+            state.experiment_state.model_copy(
+                deep=True,
+                update={
+                    "current_stage": "optional_gradient_path",
+                    "updated_at": datetime.now(timezone.utc),
+                    "notes": [
+                        *state.experiment_state.notes,
+                        "Gradient-enhanced path is not enabled in the current deterministic mock-first workflow.",
+                    ],
+                    "workflow_metadata": self._with_workflow_metadata(
+                        state.experiment_state.workflow_metadata,
+                        surrogate_stack_history=[
+                            item.model_dump(mode="json") for item in stack_history
+                        ],
+                        gradient_path={
+                            "enabled": False,
+                            "reason": "gradient-enhanced path is not enabled in the current deterministic mock-first workflow",
+                        },
+                    ),
+                },
+            )
+        )
+        return state.model_copy(
+            deep=True,
+            update={
+                "experiment_state": persisted_state,
+                "surrogate_stack_history": stack_history,
+                "current_node": "compute_dfi_surface",
+                "trace": self._append_trace(
+                    state.trace,
+                    node_name="optional_gradient_path",
+                    message="Recorded the optional gradient path status for the current workflow iteration.",
+                ),
+            },
+        )
+
+    def _compute_dfi_surface(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
+        """Compute the adaptive DFI surface over the corrected surrogate."""
+        low_fidelity_result = state.low_fidelity_result
+        corrected_polar = state.corrected_polar
+        if low_fidelity_result is None or corrected_polar is None:
+            msg = "low_fidelity_result and corrected_polar are required before compute_dfi_surface"
+            raise RuntimeError(msg)
+
+        conservative_mode = (
+            bool(state.trend_adequacy_history)
+            and state.trend_adequacy_history[-1].classification == TrendAdequacyClass.POOR
+        )
+        high_fidelity_results_for_dfi = (
+            [] if conservative_mode else state.experiment_state.high_fidelity_anchor_results
+        )
+        ranked_candidates = self._fidelity_indicator_service.rank_candidates(
+            request=state.request,
+            low_fidelity_result=low_fidelity_result,
+            corrected_polar=corrected_polar,
+            high_fidelity_anchor_results=high_fidelity_results_for_dfi,
+            occupied_aoa_deg=self._occupied_hf_anchor_aoa_deg(state.experiment_state),
+            selection_limit=self._remaining_hf_budget(state.experiment_state),
+        )
+        dfi_snapshot = DFIArtifactSnapshot(
+            iteration_index=state.experiment_state.current_iteration,
+            candidate_count=len(ranked_candidates),
+            selected_count=sum(1 for decision in ranked_candidates if decision.selected),
+            collocated_discrepancy_sample_count=max(
+                (decision.candidate.collocated_discrepancy_sample_count for decision in ranked_candidates),
+                default=0,
+            ),
+            indicator_names=[decision.indicator_name.value for decision in ranked_candidates],
+            selected_indicator_names=[
+                decision.indicator_name.value for decision in ranked_candidates if decision.selected
+            ],
+            selected_aoa_deg=[
+                decision.candidate.condition.aoa_deg for decision in ranked_candidates if decision.selected
+            ],
+            conservative_mode=conservative_mode,
+            rationale=(
+                ["poor trend adequacy forces conservative B-DFI routing"]
+                if conservative_mode
+                else ["DFI routing uses discrepancy support when collocated anchors exist"]
+            ),
+            ranked_decisions=ranked_candidates,
+        )
+        dfi_history = [*state.dfi_artifact_history, dfi_snapshot]
+        persisted_state = self._repository.save(
+            state.experiment_state.model_copy(
+                deep=True,
+                update={
+                    "current_stage": "compute_dfi_surface",
+                    "updated_at": datetime.now(timezone.utc),
+                    "notes": [
+                        *state.experiment_state.notes,
+                        f"Computed a DFI surface over {len(ranked_candidates)} adaptive candidates.",
+                    ],
+                    "workflow_metadata": self._with_workflow_metadata(
+                        state.experiment_state.workflow_metadata,
+                        dfi_artifact_history=[
+                            item.model_dump(mode="json") for item in dfi_history
+                        ],
+                    ),
                 },
             )
         )
@@ -510,17 +691,18 @@ class ExperimentWorkflowGraph:
             update={
                 "experiment_state": persisted_state,
                 "ranked_candidate_decisions": ranked_candidates,
-                "current_node": "choose_batch_infill",
+                "dfi_artifact_history": dfi_history,
+                "current_node": "choose_hybrid_infill_batch",
                 "trace": self._append_trace(
                     state.trace,
-                    node_name="score_candidates",
-                    message=f"Scored {len(ranked_candidates)} candidates for adaptive HF evaluation.",
+                    node_name="compute_dfi_surface",
+                    message=f"Computed DFI scores for {len(ranked_candidates)} adaptive candidates.",
                 ),
             },
         )
 
-    def _choose_batch_infill(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
-        """Choose a diverse adaptive HF batch from the ranked candidates."""
+    def _choose_hybrid_infill_batch(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
+        """Choose the adaptive hybrid infill batch from the DFI-ranked candidates."""
         remaining_budget = self._remaining_hf_budget(state.experiment_state)
         batch_size = min(
             state.request.verification_policy.adaptive_refinement.proposal_count,
@@ -534,16 +716,35 @@ class ExperimentWorkflowGraph:
             iteration_index=state.experiment_state.current_iteration + 1,
             occupied_aoa_deg=self._occupied_hf_anchor_aoa_deg(state.experiment_state),
         )
+        infill_snapshot = InfillStrategySnapshot(
+            iteration_index=state.experiment_state.current_iteration + 1,
+            strategy_name=(
+                selection.selected_anchor_requests[0].source_infill_strategy
+                if selection.selected_anchor_requests
+                else "hybrid_3point_v1"
+            ),
+            selected_aoa_deg=[
+                anchor.condition.aoa_deg for anchor in selection.selected_anchor_requests
+            ],
+            selection_notes=list(selection.selection_notes),
+        )
+        infill_history = [*state.infill_strategy_history, infill_snapshot]
         persisted_state = self._repository.save(
             state.experiment_state.model_copy(
                 deep=True,
                 update={
-                    "current_stage": "choose_batch_infill",
+                    "current_stage": "choose_hybrid_infill_batch",
                     "updated_at": datetime.now(timezone.utc),
                     "notes": [
                         *state.experiment_state.notes,
                         *selection.selection_notes,
                     ],
+                    "workflow_metadata": self._with_workflow_metadata(
+                        state.experiment_state.workflow_metadata,
+                        infill_strategy_history=[
+                            item.model_dump(mode="json") for item in infill_history
+                        ],
+                    ),
                 },
             )
         )
@@ -552,11 +753,122 @@ class ExperimentWorkflowGraph:
             update={
                 "experiment_state": persisted_state,
                 "batch_infill_selection": selection,
+                "infill_strategy_history": infill_history,
+                "current_node": "decide_lf_or_hf_per_candidate",
+                "trace": self._append_trace(
+                    state.trace,
+                    node_name="choose_hybrid_infill_batch",
+                    message=f"Selected {len(selection.selected_anchor_requests)} adaptive HF infill anchors.",
+                ),
+            },
+        )
+
+    def _decide_lf_or_hf_per_candidate(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
+        """Persist the HF-vs-surrogate decision outcome for the ranked candidate batch."""
+        selection = state.batch_infill_selection
+        if selection is None:
+            msg = "batch_infill_selection is required before decide_lf_or_hf_per_candidate"
+            raise RuntimeError(msg)
+        selected_aoa_deg = [anchor.condition.aoa_deg for anchor in selection.selected_anchor_requests]
+        message = (
+            f"Marked {len(selected_aoa_deg)} candidates for HF truth maintenance; "
+            f"remaining candidates stay on the corrected surrogate."
+        )
+        persisted_state = self._repository.save(
+            state.experiment_state.model_copy(
+                deep=True,
+                update={
+                    "current_stage": "decide_lf_or_hf_per_candidate",
+                    "updated_at": datetime.now(timezone.utc),
+                    "notes": [
+                        *state.experiment_state.notes,
+                        message,
+                    ],
+                },
+            )
+        )
+        return state.model_copy(
+            deep=True,
+            update={
+                "experiment_state": persisted_state,
+                "current_node": "update_surrogate_dfi_and_ccf",
+                "trace": self._append_trace(
+                    state.trace,
+                    node_name="decide_lf_or_hf_per_candidate",
+                    message=message,
+                ),
+            },
+        )
+
+    def _update_surrogate_dfi_and_ccf(self, state: OrchestrationGraphState) -> OrchestrationGraphState:
+        """Track CCF and persist blended-workflow metadata before verification."""
+        latest_dfi = state.dfi_artifact_history[-1] if state.dfi_artifact_history else None
+        latest_trend = state.trend_adequacy_history[-1] if state.trend_adequacy_history else None
+        latest_stack = state.surrogate_stack_history[-1] if state.surrogate_stack_history else None
+        ranked_candidates = state.ranked_candidate_decisions
+        selected_decisions = [decision for decision in ranked_candidates if decision.selected]
+        ccf_snapshot = self._ccf_tracker.track(
+            CCFComponents(
+                hf_function=float(latest_stack.bridge_training_sample_count if latest_stack is not None else 0.0),
+                hf_gradient=float(
+                    sum(decision.indicator_probability for decision in selected_decisions) / len(selected_decisions)
+                ) if selected_decisions else 0.0,
+                lf_function=float(latest_trend.aggregate_score if latest_trend is not None else 0.0),
+                lf_gradient=float(
+                    sum(decision.regime_transition_score for decision in ranked_candidates) / len(ranked_candidates)
+                ) if ranked_candidates else 0.0,
+            )
+        )
+        ccf_history = [*state.ccf_history, ccf_snapshot]
+        correction_metadata = dict(state.correction_model_metadata or {})
+        correction_metadata["trend_adequacy"] = (
+            latest_trend.model_dump(mode="json") if latest_trend is not None else None
+        )
+        correction_metadata["surrogate_stack"] = (
+            latest_stack.model_dump(mode="json") if latest_stack is not None else None
+        )
+        correction_metadata["dfi"] = latest_dfi.model_dump(mode="json") if latest_dfi is not None else None
+        correction_metadata["ccf"] = [snapshot.model_dump(mode="json") for snapshot in ccf_history]
+        persisted_state = self._repository.save(
+            state.experiment_state.model_copy(
+                deep=True,
+                update={
+                    "current_stage": "update_surrogate_dfi_and_ccf",
+                    "updated_at": datetime.now(timezone.utc),
+                    "notes": [
+                        *state.experiment_state.notes,
+                        f"Tracked CCF history length {len(ccf_history)} and persisted blended workflow metadata.",
+                    ],
+                    "workflow_metadata": self._with_workflow_metadata(
+                        state.experiment_state.workflow_metadata,
+                        ccf_history=[snapshot.model_dump(mode="json") for snapshot in ccf_history],
+                        trend_adequacy_history=[
+                            item.model_dump(mode="json") for item in state.trend_adequacy_history
+                        ],
+                        surrogate_stack_history=[
+                            item.model_dump(mode="json") for item in state.surrogate_stack_history
+                        ],
+                        dfi_artifact_history=[
+                            item.model_dump(mode="json") for item in state.dfi_artifact_history
+                        ],
+                        infill_strategy_history=[
+                            item.model_dump(mode="json") for item in state.infill_strategy_history
+                        ],
+                    ),
+                },
+            )
+        )
+        return state.model_copy(
+            deep=True,
+            update={
+                "experiment_state": persisted_state,
+                "ccf_history": ccf_history,
+                "correction_model_metadata": correction_metadata,
                 "current_node": "verify",
                 "trace": self._append_trace(
                     state.trace,
-                    node_name="choose_batch_infill",
-                    message=f"Selected {len(selection.selected_anchor_requests)} adaptive HF infill anchors.",
+                    node_name="update_surrogate_dfi_and_ccf",
+                    message="Updated CCF tracking and persisted the blended workflow metadata bundle.",
                 ),
             },
         )
@@ -587,7 +899,7 @@ class ExperimentWorkflowGraph:
             )
             else []
         )
-        next_node = "run_hf" if pending_anchor_requests else "finalize_report"
+        next_node = "initial_hf_seeds" if pending_anchor_requests else "finalize_report"
         persisted_state = self._repository.save(
             state.experiment_state.model_copy(
                 deep=True,
@@ -599,6 +911,10 @@ class ExperimentWorkflowGraph:
                         *state.experiment_state.notes,
                         verification_report.summary or "Verification completed.",
                     ],
+                    "workflow_metadata": self._with_workflow_metadata(
+                        state.experiment_state.workflow_metadata,
+                        latest_verification=verification_report.model_dump(mode="json"),
+                    ),
                 },
             )
         )
@@ -631,6 +947,10 @@ class ExperimentWorkflowGraph:
             final_status = state.experiment_state.status
 
         completed_at = datetime.now(timezone.utc)
+        final_workflow_metadata = self._with_workflow_metadata(
+            state.experiment_state.workflow_metadata,
+            finalized_with_metadata=True,
+        )
         final_result = ExperimentResult(
             analysis_id=state.analysis_id,
             status=final_status,
@@ -639,6 +959,7 @@ class ExperimentWorkflowGraph:
             corrected_polar=state.corrected_polar or state.experiment_state.corrected_polar,
             optimization_result=state.optimization_result or state.experiment_state.optimization_result,
             verification_report=verification_report,
+            workflow_metadata=final_workflow_metadata,
             completed_at=completed_at,
         )
         pre_report_state = state.experiment_state.model_copy(
@@ -649,6 +970,7 @@ class ExperimentWorkflowGraph:
                 "updated_at": completed_at,
                 "corrected_polar": state.corrected_polar or state.experiment_state.corrected_polar,
                 "optimization_result": state.optimization_result or state.experiment_state.optimization_result,
+                "workflow_metadata": final_workflow_metadata,
                 "result": final_result,
             },
         )
@@ -686,6 +1008,84 @@ class ExperimentWorkflowGraph:
                 ),
             },
         )
+
+    def _assess_trend_adequacy(
+        self,
+        *,
+        request: AnalysisRequest,
+        low_fidelity_result,
+        high_fidelity_anchor_results,
+    ) -> TrendAdequacyAssessment:
+        """Return the latest LF/HF trend adequacy assessment."""
+        training_points = self._build_collocated_training_points(
+            request=request,
+            low_fidelity_result=low_fidelity_result,
+            high_fidelity_anchor_results=high_fidelity_anchor_results,
+        )
+        if not training_points:
+            return TrendAdequacyAssessment(
+                classification=TrendAdequacyClass.UNCERTAIN,
+                aggregate_score=0.5,
+                rank_agreement_score=0.5,
+                normalized_discrepancy_score=0.5,
+                normalized_discrepancy_value=0.0,
+                regime_alignment_score=0.0,
+                training_sample_count=0,
+                reference_transition_count=0,
+                rationale=[
+                    "classified_as=uncertain",
+                    "no collocated LF/HF discrepancy samples were available",
+                ],
+                summary="LF/HF trend adequacy is uncertain because no collocated discrepancy samples are available.",
+            )
+        reference_transition_aoa_deg = [
+            *low_fidelity_result.regime_summary.nonlinear_onset_candidates_aoa_deg,
+            *low_fidelity_result.regime_summary.stall_onset_candidates_aoa_deg,
+        ]
+        return self._trend_assessor.assess(
+            training_points,
+            reference_transition_aoa_deg=reference_transition_aoa_deg,
+        )
+
+    def _build_collocated_training_points(
+        self,
+        *,
+        request: AnalysisRequest,
+        low_fidelity_result,
+        high_fidelity_anchor_results,
+    ) -> list[object]:
+        """Build optional collocated training points for trend and bridge diagnostics."""
+        low_fidelity_points = list(low_fidelity_result.raw_polar_curve.points)
+        tolerance_deg = 0.25
+        training_points: list[object] = []
+        for result in high_fidelity_anchor_results:
+            if result.run_metadata.status != SolverRunStatus.SUCCEEDED or result.polar_point is None:
+                continue
+            nearest_low_fidelity_point = min(
+                low_fidelity_points,
+                key=lambda point: abs(point.condition.aoa_deg - result.polar_point.condition.aoa_deg),
+            )
+            if abs(nearest_low_fidelity_point.condition.aoa_deg - result.polar_point.condition.aoa_deg) > tolerance_deg:
+                continue
+            training_points.append(
+                self._correction_service.build_training_points(
+                    request=request,
+                    low_fidelity_polar=low_fidelity_result.raw_polar_curve,
+                    high_fidelity_anchor_results=[result],
+                    anchor_pairing_tolerance_deg=tolerance_deg,
+                )[0]
+            )
+        return training_points
+
+    @staticmethod
+    def _with_workflow_metadata(
+        current_metadata: dict[str, object],
+        **updates: object,
+    ) -> dict[str, object]:
+        """Return workflow metadata merged with JSON-safe updates."""
+        merged = dict(current_metadata)
+        merged.update(updates)
+        return merged
 
     @staticmethod
     def _append_trace(

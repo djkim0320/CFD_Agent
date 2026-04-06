@@ -27,6 +27,7 @@ from cfd_agent.domain import (
     VerificationPolicy,
 )
 from cfd_agent.high_fidelity import (
+    BatchInfillStrategy,
     BatchInfillSelectionConfig,
     BatchInfillSelector,
     HighFidelityExecutionBackend,
@@ -570,6 +571,9 @@ class HighFidelityPipelineTests(unittest.TestCase):
         self.assertTrue(
             all(anchor.source_policy_name == "batch_infill_selector" for anchor in result.selected_anchor_requests)
         )
+        self.assertTrue(
+            all(anchor.source_infill_strategy == BatchInfillStrategy.HYBRID_3POINT_V1.value for anchor in result.selected_anchor_requests)
+        )
 
     def test_batch_infill_selector_preserves_objective_diversity_when_scores_are_close(self) -> None:
         """The infill selector should keep support for multi-objective adaptive batches."""
@@ -629,6 +633,155 @@ class HighFidelityPipelineTests(unittest.TestCase):
             self.assertGreater(anchor.selection_score, 0.0)
             self.assertTrue(anchor.selection_rationale)
             self.assertEqual(anchor.source_policy_name, "batch_infill_selector")
+            self.assertEqual(anchor.source_infill_strategy, BatchInfillStrategy.HYBRID_3POINT_V1.value)
+
+    def test_batch_infill_selector_hybrid_strategy_uses_augmentation_and_preserves_metadata(self) -> None:
+        """The default hybrid strategy should avoid clustered role picks and preserve traceability."""
+        request = make_request()
+        selector = BatchInfillSelector(
+            BatchInfillSelectionConfig(
+                strategy=BatchInfillStrategy.HYBRID_3POINT_V1,
+                min_spacing_deg=2.0,
+                allow_spacing_relaxation=False,
+                hybrid_role_shortlist_size=3,
+            )
+        )
+        ranked_candidates = [
+            SimpleNamespace(
+                candidate=SimpleNamespace(
+                    condition=request.operating_point.model_copy(update={"aoa_deg": 4.0}),
+                ),
+                total_score=1.0,
+                uncertainty_score=1.0,
+                estimated_discrepancy_score=0.2,
+                regime_transition_score=0.1,
+                constraint_proximity_score=0.0,
+                expected_improvement_score=None,
+                predicted_objective_value=None,
+                rationale=["highest uncertainty"],
+            ),
+            SimpleNamespace(
+                candidate=SimpleNamespace(
+                    condition=request.operating_point.model_copy(update={"aoa_deg": 4.5}),
+                ),
+                total_score=0.97,
+                uncertainty_score=0.4,
+                estimated_discrepancy_score=0.25,
+                regime_transition_score=0.05,
+                constraint_proximity_score=0.0,
+                expected_improvement_score=1.1,
+                predicted_objective_value=-0.15,
+                rationale=["expected improvement candidate"],
+            ),
+            SimpleNamespace(
+                candidate=SimpleNamespace(
+                    condition=request.operating_point.model_copy(update={"aoa_deg": 10.0}),
+                ),
+                total_score=0.9,
+                uncertainty_score=0.35,
+                estimated_discrepancy_score=0.7,
+                regime_transition_score=0.0,
+                constraint_proximity_score=0.1,
+                expected_improvement_score=1.0,
+                predicted_objective_value=-0.2,
+                rationale=["expected improvement candidate"],
+            ),
+            SimpleNamespace(
+                candidate=SimpleNamespace(
+                    condition=request.operating_point.model_copy(update={"aoa_deg": -3.0}),
+                ),
+                total_score=0.88,
+                uncertainty_score=0.2,
+                estimated_discrepancy_score=0.45,
+                regime_transition_score=1.0,
+                constraint_proximity_score=0.0,
+                expected_improvement_score=None,
+                predicted_objective_value=None,
+                rationale=["near a nonlinear regime transition"],
+            ),
+        ]
+
+        result = selector.select(
+            analysis_id="analysis-test",
+            request=request,
+            ranked_candidates=ranked_candidates,
+            batch_size=3,
+            iteration_index=2,
+        )
+
+        selected_aoa_deg = [anchor.condition.aoa_deg for anchor in result.selected_anchor_requests]
+        self.assertEqual(selected_aoa_deg, [4.0, 10.0, -3.0])
+        self.assertNotIn(4.5, selected_aoa_deg)
+        self.assertEqual(len(selected_aoa_deg), len(set(selected_aoa_deg)))
+        self.assertTrue(any("hybrid_3point_v1" in note for note in result.selection_notes))
+        for anchor in result.selected_anchor_requests:
+            self.assertEqual(anchor.iteration_index, 2)
+            self.assertEqual(anchor.source_policy_name, "batch_infill_selector")
+            self.assertEqual(anchor.source_infill_strategy, BatchInfillStrategy.HYBRID_3POINT_V1.value)
+            self.assertGreater(anchor.selection_score, 0.0)
+            self.assertTrue(anchor.selection_rationale)
+        self.assertTrue(
+            any("maximum uncertainty infill point" in rationale for anchor in result.selected_anchor_requests for rationale in anchor.selection_rationale)
+        )
+        self.assertTrue(
+            any("predicted-minimum infill point" in rationale or "expected-improvement infill point" in rationale for anchor in result.selected_anchor_requests for rationale in anchor.selection_rationale)
+        )
+        self.assertTrue(
+            any("DFI-risk regime-critical infill point" in rationale for anchor in result.selected_anchor_requests for rationale in anchor.selection_rationale)
+        )
+
+    def test_batch_infill_selector_legacy_strategy_remains_available_for_benchmarking(self) -> None:
+        """The older greedy strategy should remain callable for benchmarking comparisons."""
+        request = make_request()
+        selector = BatchInfillSelector(
+            BatchInfillSelectionConfig(
+                strategy=BatchInfillStrategy.GREEDY_LEGACY_V1,
+                min_spacing_deg=2.0,
+                spacing_bonus_weight=0.5,
+                objective_diversity_weight=0.0,
+            )
+        )
+        ranked_candidates = [
+            AdaptiveAnchorCandidate(
+                aoa_deg=4.0,
+                total_score=1.0,
+                uncertainty_score=1.0,
+                reasons=["uncertainty"],
+            ),
+            AdaptiveAnchorCandidate(
+                aoa_deg=4.8,
+                total_score=0.98,
+                uncertainty_score=0.98,
+                reasons=["uncertainty"],
+            ),
+            AdaptiveAnchorCandidate(
+                aoa_deg=10.0,
+                total_score=0.82,
+                estimated_discrepancy_score=0.82,
+                reasons=["estimated_discrepancy"],
+            ),
+            AdaptiveAnchorCandidate(
+                aoa_deg=-3.0,
+                total_score=0.8,
+                regime_transition_score=0.8,
+                reasons=["regime_transition"],
+            ),
+        ]
+
+        result = selector.select(
+            analysis_id="analysis-test",
+            request=request,
+            ranked_candidates=ranked_candidates,
+            batch_size=3,
+            iteration_index=3,
+        )
+
+        selected_aoa_deg = [anchor.condition.aoa_deg for anchor in result.selected_anchor_requests]
+        self.assertEqual(selected_aoa_deg, [4.0, 10.0, -3.0])
+        self.assertTrue(any("greedy legacy adaptive infill" in note.lower() for note in result.selection_notes))
+        self.assertTrue(
+            all(anchor.source_infill_strategy == BatchInfillStrategy.GREEDY_LEGACY_V1.value for anchor in result.selected_anchor_requests)
+        )
 
     def test_high_fidelity_runner_executes_selected_anchors_and_persists_state(self) -> None:
         """The HF runner should execute the selected anchors and persist results."""

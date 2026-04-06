@@ -19,6 +19,7 @@ from cfd_agent.domain import (
 )
 from cfd_agent.fusion import (
     AdditiveDiscrepancyCorrectionModel,
+    CCFTrackingConfig,
     CorrectionModelConfig,
     CorrectionModelService,
 )
@@ -207,6 +208,12 @@ class FusionCorrectionTests(unittest.TestCase):
                 gp_alpha=1e-4,
                 kernel_scale=2.5,
                 anchor_pairing_tolerance_deg=0.4,
+                ccf_tracking=CCFTrackingConfig(
+                    hf_function_weight=0.6,
+                    hf_gradient_weight=0.2,
+                    lf_function_weight=0.1,
+                    lf_gradient_weight=0.1,
+                ),
             )
         )
 
@@ -221,6 +228,8 @@ class FusionCorrectionTests(unittest.TestCase):
         self.assertEqual(metadata["config"]["gp_alpha"], 1e-4)
         self.assertEqual(metadata["config"]["kernel_scale"], 2.5)
         self.assertEqual(metadata["config"]["anchor_pairing_tolerance_deg"], 0.4)
+        self.assertEqual(metadata["config"]["ccf_tracking"]["hf_function_weight"], 0.6)
+        self.assertEqual(metadata["config"]["ccf_tracking"]["lf_gradient_weight"], 0.1)
         self.assertFalse(metadata["targets"]["cl"]["scale_features"])
 
     def test_duplicate_successful_hf_anchor_results_raise_explicit_error(self) -> None:

@@ -69,6 +69,7 @@ class AdaptiveHighFidelityRefinementService:
             request=request,
             low_fidelity_result=low_fidelity_result,
             corrected_polar=corrected_polar,
+            high_fidelity_anchor_results=high_fidelity_anchor_results,
             occupied_aoa_deg=existing_anchor_aoa_deg,
             active_constraints=active_constraint_list,
             selection_limit=selection_limit,

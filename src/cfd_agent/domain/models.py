@@ -427,6 +427,7 @@ class HFAnchorRequest(BaseModel):
     selection_score: NonNegativeFloat = 0.0
     selection_rationale: list[str] = Field(default_factory=list)
     source_policy_name: str = Field(default="unspecified", min_length=1)
+    source_infill_strategy: str | None = Field(default=None, min_length=1)
     selection_reason: str = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -434,6 +435,8 @@ class HFAnchorRequest(BaseModel):
         """Preserve backward compatibility while ensuring traceable selection metadata."""
         if not self.selection_rationale:
             self.selection_rationale = [self.selection_reason]
+        if self.source_infill_strategy is None:
+            self.source_infill_strategy = self.source_policy_name
         return self
 
 
@@ -648,6 +651,7 @@ class ExperimentResult(BaseModel):
     corrected_polar: CorrectedPolarCurve | None = None
     optimization_result: SurrogateOptimizationResult | None = None
     verification_report: VerificationReport | None = None
+    workflow_metadata: dict[str, object] = Field(default_factory=dict)
     report: ExperimentReportArtifact | None = None
     completed_at: datetime | None = None
 
@@ -682,6 +686,7 @@ class ExperimentState(BaseModel):
     corrected_polar: CorrectedPolarCurve | None = None
     optimization_result: SurrogateOptimizationResult | None = None
     verification_report: VerificationReport | None = None
+    workflow_metadata: dict[str, object] = Field(default_factory=dict)
     report: ExperimentReportArtifact | None = None
     result: ExperimentResult | None = None
 

@@ -31,15 +31,17 @@ from cfd_agent.settings import AppSettings, LLMBackend
 
 DEFAULT_WORKFLOW_NODES = [
     "parse_spec",
-    "build_fidelity_ladder",
-    "run_lf_sweep",
-    "detect_regimes",
-    "choose_initial_hf",
-    "run_hf",
-    "fit_vf_surrogate",
-    "optimize_surrogate",
-    "score_candidates",
-    "choose_batch_infill",
+    "initial_sampling",
+    "lf_sweep",
+    "initial_hf_seeds",
+    "trend_assessment",
+    "build_vf_backbone",
+    "build_additive_bridge_if_possible",
+    "optional_gradient_path",
+    "compute_dfi_surface",
+    "choose_hybrid_infill_batch",
+    "decide_lf_or_hf_per_candidate",
+    "update_surrogate_dfi_and_ccf",
     "verify",
     "finalize_report",
 ]
@@ -98,8 +100,8 @@ class MockExperimentLLMClient:
             planned_nodes=list(DEFAULT_WORKFLOW_NODES),
             supports_adaptive_refinement=True,
             summary=(
-                "Run an LF sweep, seed HF anchors, fit a variable-fidelity surrogate, optimize on the corrected surrogate, "
-                f"and iterate candidate scoring, batch infill, and verification for up to {max_iterations} rounds."
+                "Run LF sampling, execute initial HF seeds, assess trend adequacy, build the blended variable-fidelity stack, "
+                f"compute DFI-guided adaptive infill, and verify for up to {max_iterations} rounds."
             ),
         )
 

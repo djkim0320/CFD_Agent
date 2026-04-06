@@ -13,8 +13,10 @@ from cfd_agent.domain import (
     ExperimentStatusView,
 )
 from cfd_agent.fusion import (
-    AdditiveDiscrepancyGaussianProcessSurrogate,
+    CCFTracker,
     CorrectionModelService,
+    IntegratedStackedVariableFidelitySurrogate,
+    TrendAdequacyAssessor,
 )
 from cfd_agent.high_fidelity import (
     BatchInfillSelector,
@@ -178,9 +180,11 @@ def build_default_orchestrator(
         ),
         correction_service=CorrectionModelService(),
         surrogate_optimization_service=SurrogateOptimizationService(),
-        vf_surrogate_factory=AdditiveDiscrepancyGaussianProcessSurrogate,
+        vf_surrogate_factory=IntegratedStackedVariableFidelitySurrogate,
         fidelity_indicator_service=DynamicFidelityIndicatorService(),
         verification_service=RuntimeVerificationService(),
+        trend_assessor=TrendAdequacyAssessor(),
+        ccf_tracker=CCFTracker(),
         request_validator=request_path_policy.validate_request,
     )
     return AnalysisOrchestrator(
