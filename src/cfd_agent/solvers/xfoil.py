@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 import tempfile
+from uuid import uuid4
 
 from cfd_agent.domain import AnalysisRequest, AirfoilGeometryParameters
-from cfd_agent.solvers.base import LowFidelitySolver, SubprocessSolverAdapter
+from cfd_agent.solvers.base import LowFidelitySolver, SolverExecutionError, SubprocessSolverAdapter
 from cfd_agent.solvers.contracts import CapturedProcessOutput, SolverAdapterResult, SolverCommand
 from cfd_agent.solvers.parsers import (
     build_low_fidelity_result,
@@ -57,6 +59,7 @@ class XfoilLowFidelitySolver(SubprocessSolverAdapter, LowFidelitySolver):
         process_output: CapturedProcessOutput,
         *,
         polar_text: str | None = None,
+        artifacts_uri: str | None = None,
     ) -> SolverAdapterResult:
         """Parse either XFOIL polar text or a fallback CSV-like output."""
         records = self._parse_output_text((polar_text or "").strip() or process_output.stdout)
@@ -68,26 +71,98 @@ class XfoilLowFidelitySolver(SubprocessSolverAdapter, LowFidelitySolver):
             records=records,
             wall_time_seconds=process_output.duration_seconds,
             captured_output=process_output,
+            artifacts_uri=artifacts_uri,
         )
 
     def run_sweep(self, analysis_id: str, request: AnalysisRequest) -> SolverAdapterResult:
         """Execute XFOIL if enabled and available, otherwise fail with guidance."""
+        configured_work_root = self._resolve_work_root(request)
+        if configured_work_root is not None:
+            working_directory = configured_work_root / f"xfoil_sweep_{uuid4().hex[:8]}"
+            working_directory.mkdir(parents=True, exist_ok=True)
+            return self._run_sweep_in_directory(
+                analysis_id=analysis_id,
+                request=request,
+                working_directory=working_directory,
+                persist_artifacts=True,
+            )
+
         with tempfile.TemporaryDirectory(prefix="cfd-agent-xfoil-") as temp_dir:
-            working_directory = Path(temp_dir)
-            polar_path = working_directory / "xfoil_polar.txt"
-            command = self.build_command(
-                request,
-                working_directory=str(working_directory),
-                polar_filename=polar_path.name,
+            return self._run_sweep_in_directory(
+                analysis_id=analysis_id,
+                request=request,
+                working_directory=Path(temp_dir),
+                persist_artifacts=False,
             )
+
+    def _run_sweep_in_directory(
+        self,
+        *,
+        analysis_id: str,
+        request: AnalysisRequest,
+        working_directory: Path,
+        persist_artifacts: bool,
+    ) -> SolverAdapterResult:
+        """Execute one XFOIL sweep in the provided working directory."""
+        polar_path = working_directory / "xfoil_polar.txt"
+        command = self.build_command(
+            request,
+            working_directory=str(working_directory),
+            polar_filename=polar_path.name,
+        )
+        if command.stdin_text is not None:
+            (working_directory / "xfoil.in").write_text(command.stdin_text, encoding="utf-8")
+
+        try:
             process_output = self.execute_command(command)
-            polar_text = polar_path.read_text(encoding="utf-8") if polar_path.exists() else ""
-            return self.parse_process_output(
-                analysis_id,
-                request,
-                process_output,
-                polar_text=polar_text,
+        except SolverExecutionError as exc:
+            if persist_artifacts:
+                self._write_process_logs(
+                    working_directory=working_directory,
+                    stdout=exc.stdout,
+                    stderr=exc.stderr,
+                )
+            raise
+
+        if persist_artifacts:
+            self._write_process_logs(
+                working_directory=working_directory,
+                stdout=process_output.stdout,
+                stderr=process_output.stderr,
             )
+
+        polar_text = polar_path.read_text(encoding="utf-8") if polar_path.exists() else ""
+        return self.parse_process_output(
+            analysis_id,
+            request,
+            process_output,
+            polar_text=polar_text,
+            artifacts_uri=str(working_directory) if persist_artifacts else None,
+        )
+
+    @staticmethod
+    def _resolve_work_root(request: AnalysisRequest) -> Path | None:
+        """Resolve the optional persistent XFOIL work root."""
+        raw_path = (
+            request.lf_solver.settings.get("work_root")
+            or os.getenv("CFD_AGENT_XFOIL_WORK_ROOT")
+        )
+        if raw_path is None:
+            return None
+        work_root = Path(str(raw_path)).expanduser().resolve()
+        work_root.mkdir(parents=True, exist_ok=True)
+        return work_root
+
+    @staticmethod
+    def _write_process_logs(
+        *,
+        working_directory: Path,
+        stdout: str,
+        stderr: str,
+    ) -> None:
+        """Persist captured XFOIL logs for reproducibility and debugging."""
+        (working_directory / "stdout.txt").write_text(stdout, encoding="utf-8")
+        (working_directory / "stderr.txt").write_text(stderr, encoding="utf-8")
 
     @classmethod
     def _build_input_script(

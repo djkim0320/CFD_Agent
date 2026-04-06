@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from cfd_agent.domain import (
     AnalysisRequest,
     CorrectedPolarCurve,
@@ -56,17 +58,21 @@ class AnalysisOrchestrator:
         graph: ExperimentWorkflowGraph,
         requirement_parser: RequirementParserTool,
         workflow_planner: WorkflowPlannerTool,
+        request_validator: Callable[[AnalysisRequest], None] | None = None,
     ) -> None:
         self._repository = repository
         self._graph = graph
         self._requirement_parser = requirement_parser
         self._workflow_planner = workflow_planner
+        self._request_validator = request_validator
 
     def submit_analysis(self, request: AnalysisRequest) -> ExperimentState:
         """Create and persist a planned experiment without executing the workflow."""
         parsing = self._requirement_parser.run(
             RequirementParsingRequest(structured_request=request)
         )
+        if self._request_validator is not None:
+            self._request_validator(parsing.analysis_request)
         planning = self._workflow_planner.run(
             WorkflowPlanningRequest(analysis_request=parsing.analysis_request)
         )
@@ -150,6 +156,7 @@ def build_default_orchestrator(
             tracker=build_experiment_tracker(resolved_settings),
         )
     llm_client = build_llm_client(resolved_settings)
+    request_path_policy = resolved_settings.build_request_path_policy()
     requirement_parser = RequirementParserTool(llm_client)
     workflow_planner = WorkflowPlannerTool(llm_client)
     report_generator = ReportGeneratorTool(llm_client)
@@ -174,10 +181,12 @@ def build_default_orchestrator(
         vf_surrogate_factory=AdditiveDiscrepancyGaussianProcessSurrogate,
         fidelity_indicator_service=DynamicFidelityIndicatorService(),
         verification_service=RuntimeVerificationService(),
+        request_validator=request_path_policy.validate_request,
     )
     return AnalysisOrchestrator(
         repository=repo,
         graph=graph,
         requirement_parser=requirement_parser,
         workflow_planner=workflow_planner,
+        request_validator=request_path_policy.validate_request,
     )

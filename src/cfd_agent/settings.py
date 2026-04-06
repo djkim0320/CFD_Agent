@@ -42,6 +42,9 @@ class AppSettings(BaseModel):
     database_url: str = "sqlite:///./artifacts/cfd_agent.db"
     default_low_fidelity_adapter: str = "mock-lf"
     default_high_fidelity_adapter: str = "mock-hf"
+    allow_trusted_local_paths: bool = True
+    allowed_input_roots: list[Path] = Field(default_factory=list)
+    allowed_output_roots: list[Path] = Field(default_factory=list)
     hf_execution_backend: str = "local"
     hf_work_root: Path = Path("artifacts/hf_jobs")
     hf_slurm_partition: str | None = None
@@ -69,6 +72,9 @@ class AppSettings(BaseModel):
             "database_url": "CFD_AGENT_DATABASE_URL",
             "default_low_fidelity_adapter": "CFD_AGENT_DEFAULT_LOW_FIDELITY_ADAPTER",
             "default_high_fidelity_adapter": "CFD_AGENT_DEFAULT_HIGH_FIDELITY_ADAPTER",
+            "allow_trusted_local_paths": "CFD_AGENT_ALLOW_TRUSTED_LOCAL_PATHS",
+            "allowed_input_roots": "CFD_AGENT_ALLOWED_INPUT_ROOTS",
+            "allowed_output_roots": "CFD_AGENT_ALLOWED_OUTPUT_ROOTS",
             "hf_execution_backend": "CFD_AGENT_HF_EXECUTION_BACKEND",
             "hf_work_root": "CFD_AGENT_HF_WORK_ROOT",
             "hf_slurm_partition": "CFD_AGENT_HF_SLURM_PARTITION",
@@ -88,7 +94,30 @@ class AppSettings(BaseModel):
         }
         if "OPENAI_API_KEY" in source and "openai_api_key" not in raw_values:
             raw_values["openai_api_key"] = source["OPENAI_API_KEY"]
+        if "allowed_input_roots" in raw_values:
+            raw_values["allowed_input_roots"] = cls._split_path_roots(
+                str(raw_values["allowed_input_roots"])
+            )
+        if "allowed_output_roots" in raw_values:
+            raw_values["allowed_output_roots"] = cls._split_path_roots(
+                str(raw_values["allowed_output_roots"])
+            )
         return cls.model_validate(raw_values)
+
+    @staticmethod
+    def _split_path_roots(raw_value: str) -> list[Path]:
+        """Parse a platform-delimited root list from one environment variable."""
+        return [Path(item) for item in raw_value.split(os.pathsep) if item.strip()]
+
+    def build_request_path_policy(self):
+        """Build the request path policy used by orchestration and API execution."""
+        from cfd_agent.path_policy import RequestPathPolicy
+
+        return RequestPathPolicy(
+            allow_trusted_local_paths=self.allow_trusted_local_paths,
+            allowed_input_roots=list(self.allowed_input_roots),
+            allowed_output_roots=list(self.allowed_output_roots),
+        )
 
 
 @lru_cache(maxsize=1)

@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-import subprocess
-import time
 from pathlib import Path
 from typing import Callable, Sequence
 
 from cfd_agent.domain import AnalysisRequest, HFAnchorRequest
 from cfd_agent.settings import AppSettings
 from cfd_agent.solvers import HighFidelitySolver, SolverAdapterResult
+from cfd_agent.solvers.base import execute_solver_subprocess
 from cfd_agent.solvers.contracts import CapturedProcessOutput, SolverCommand
 
 
@@ -102,68 +101,11 @@ class SubprocessHighFidelityExecutionBackend(HighFidelityExecutionBackend, ABC):
 
     def execute_subprocess(self, command: SolverCommand) -> CapturedProcessOutput:
         """Run a subprocess command and capture normalized output."""
-        environment = self.environment.copy()
-        environment.update(command.environment)
-
-        start = time.perf_counter()
-        completed = subprocess.run(
-            [command.executable, *command.arguments],
-            input=command.stdin_text,
-            text=True,
-            capture_output=True,
-            cwd=command.working_directory,
-            env=environment or None,
-            timeout=command.timeout_seconds,
-            check=False,
+        return execute_solver_subprocess(
+            command,
+            base_environment=self.environment,
+            error_prefix="subprocess backend failed",
         )
-        duration = time.perf_counter() - start
-        output = CapturedProcessOutput(
-            command=command,
-            return_code=completed.returncode,
-            stdout=completed.stdout,
-            stderr=completed.stderr,
-            duration_seconds=duration,
-        )
-        if completed.returncode != 0:
-            msg = self._build_subprocess_error_message(
-                executable=command.executable,
-                return_code=completed.returncode,
-                stdout=completed.stdout,
-                stderr=completed.stderr,
-            )
-            raise RuntimeError(msg)
-        return output
-
-    @staticmethod
-    def _build_subprocess_error_message(
-        *,
-        executable: str,
-        return_code: int,
-        stdout: str,
-        stderr: str,
-    ) -> str:
-        """Build a compact, actionable subprocess failure message."""
-        message_parts = [
-            f"subprocess backend failed: executable={executable}",
-            f"return_code={return_code}",
-        ]
-        stderr_summary = SubprocessHighFidelityExecutionBackend._summarize_process_text(stderr)
-        stdout_summary = SubprocessHighFidelityExecutionBackend._summarize_process_text(stdout)
-        if stderr_summary:
-            message_parts.append(f"stderr={stderr_summary}")
-        if stdout_summary:
-            message_parts.append(f"stdout={stdout_summary}")
-        return ", ".join(message_parts)
-
-    @staticmethod
-    def _summarize_process_text(text: str, *, limit: int = 200) -> str:
-        """Return one compact line of process output, truncated for readability."""
-        compact = " ".join(text.split())
-        if not compact:
-            return ""
-        if len(compact) <= limit:
-            return compact
-        return compact[: limit - 3] + "..."
 
     @abstractmethod
     def build_command(

@@ -53,6 +53,7 @@ Request notes:
 
 - choose `lf_solver.adapter_name = "xfoil"`
 - prefer a NACA-style geometry name, or provide `geometry.coordinates_uri`
+- set `lf_solver.settings.work_root` or `CFD_AGENT_XFOIL_WORK_ROOT` if you want stable XFOIL artifacts for debugging
 
 Validation:
 
@@ -73,7 +74,27 @@ Request notes:
 
 - choose `hf_solver.adapter_name = "su2"`
 - provide `hf_solver.settings.config_template` if not using the environment variable
+- set `hf_solver.settings.work_root` if you want stable per-anchor case directories beneath a known root
 - ensure the base config already references a valid mesh and solver setup
+
+## Hardened API / Path Policy
+
+The default repo workflow assumes a trusted local operator. That means request payloads may point at local files that already exist on the same machine.
+
+If you expose the API to less-trusted callers, disable unrestricted request paths and set allowlists:
+
+```powershell
+$env:CFD_AGENT_ALLOW_TRUSTED_LOCAL_PATHS = "false"
+$env:CFD_AGENT_ALLOWED_INPUT_ROOTS = "C:\\cfd\\inputs;C:\\cfd\\templates"
+$env:CFD_AGENT_ALLOWED_OUTPUT_ROOTS = "C:\\cfd\\work"
+```
+
+In hardened mode:
+
+- `geometry.coordinates_uri` must stay within an allowed input root
+- `hf_solver.settings.config_template` must stay within an allowed input root
+- `lf_solver.settings.work_root` and `hf_solver.settings.work_root` must stay within an allowed output root
+- unsafe request paths are rejected before execution starts
 
 ## Future HPC / Slurm Path
 

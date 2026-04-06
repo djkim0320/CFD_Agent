@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import unittest
 
@@ -34,6 +35,9 @@ class SettingsTests(unittest.TestCase):
                 "CFD_AGENT_API_RELOAD": "true",
                 "CFD_AGENT_STORAGE_ROOT": "tmp/artifacts",
                 "CFD_AGENT_DEFAULT_HIGH_FIDELITY_ADAPTER": "mock-hf-ci",
+                "CFD_AGENT_ALLOW_TRUSTED_LOCAL_PATHS": "false",
+                "CFD_AGENT_ALLOWED_INPUT_ROOTS": os.pathsep.join(["tmp/inputs", "tmp/common"]),
+                "CFD_AGENT_ALLOWED_OUTPUT_ROOTS": "tmp/outputs",
                 "CFD_AGENT_HF_EXECUTION_BACKEND": "slurm",
                 "CFD_AGENT_ENABLE_MLFLOW": "true",
                 "CFD_AGENT_MLFLOW_EXPERIMENT_NAME": "cfd-agent-test",
@@ -44,6 +48,9 @@ class SettingsTests(unittest.TestCase):
         self.assertTrue(settings.api_reload)
         self.assertEqual(settings.storage_root, Path("tmp/artifacts"))
         self.assertEqual(settings.default_high_fidelity_adapter, "mock-hf-ci")
+        self.assertFalse(settings.allow_trusted_local_paths)
+        self.assertEqual(settings.allowed_input_roots, [Path("tmp/inputs"), Path("tmp/common")])
+        self.assertEqual(settings.allowed_output_roots, [Path("tmp/outputs")])
         self.assertEqual(settings.hf_execution_backend, "slurm")
         self.assertTrue(settings.enable_mlflow)
         self.assertEqual(settings.mlflow_experiment_name, "cfd-agent-test")

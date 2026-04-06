@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -31,7 +32,12 @@ from cfd_agent.high_fidelity import (
 from cfd_agent.low_fidelity import LowFidelitySweepService
 from cfd_agent.orchestration import build_default_orchestrator
 from cfd_agent.settings import AppSettings
-from cfd_agent.solvers import MockHighFidelitySolver, MockLowFidelitySolver, SolverAdapterResult
+from cfd_agent.solvers import (
+    MockHighFidelitySolver,
+    MockLowFidelitySolver,
+    SolverAdapterResult,
+    SolverExecutionError,
+)
 from cfd_agent.solvers.contracts import SolverCommand
 from cfd_agent.storage import InMemoryAnalysisRepository, LocalFileArtifactStore, SQLiteAnalysisRepository
 
@@ -233,7 +239,7 @@ class StorageBackendsTests(unittest.TestCase):
             result_parser=lambda *args, **kwargs: None,
         )
 
-        with self.assertRaises(RuntimeError) as context:
+        with self.assertRaises(SolverExecutionError) as context:
             backend.execute(
                 analysis_id="analysis-subprocess-diagnostics",
                 request=request,
@@ -242,8 +248,98 @@ class StorageBackendsTests(unittest.TestCase):
 
         message = str(context.exception)
         self.assertIn("subprocess backend failed", message)
+        self.assertIn("cwd=", message)
         self.assertIn("return_code=3", message)
         self.assertIn(sys.executable, message)
         self.assertIn("stderr=", message)
         self.assertIn("stdout=", message)
         self.assertIn("...", message)
+
+    def test_local_subprocess_backend_inherits_parent_environment(self) -> None:
+        """Backend subprocesses should inherit parent env before backend and command overrides."""
+        backend = LocalSubprocessHighFidelityExecutionBackend(
+            executable=sys.executable,
+            command_builder=lambda **kwargs: SolverCommand(
+                executable=kwargs["executable"],
+                arguments=[
+                    "-c",
+                    (
+                        "import os, sys; "
+                        "sys.stdout.write('|'.join(["
+                        "os.getenv('CFD_AGENT_PARENT_ENV', ''), "
+                        "os.getenv('CFD_AGENT_BACKEND_ENV', ''), "
+                        "os.getenv('CFD_AGENT_COMMAND_ENV', ''), "
+                        "os.getenv('CFD_AGENT_SHARED_ENV', '')]))"
+                    ),
+                ],
+                working_directory=kwargs["working_directory"],
+                timeout_seconds=kwargs["timeout_seconds"],
+                environment={"CFD_AGENT_COMMAND_ENV": "command", "CFD_AGENT_SHARED_ENV": "command"},
+            ),
+            result_parser=lambda *args, **kwargs: None,
+            environment={"CFD_AGENT_BACKEND_ENV": "backend", "CFD_AGENT_SHARED_ENV": "backend"},
+        )
+        command = backend.build_command(
+            analysis_id="analysis-env",
+            request=make_request(),
+            anchor_requests=[],
+        )
+
+        original_parent = os.environ.get("CFD_AGENT_PARENT_ENV")
+        original_shared = os.environ.get("CFD_AGENT_SHARED_ENV")
+        os.environ["CFD_AGENT_PARENT_ENV"] = "parent"
+        os.environ["CFD_AGENT_SHARED_ENV"] = "parent"
+        try:
+            output = backend.execute_subprocess(command)
+        finally:
+            if original_parent is None:
+                os.environ.pop("CFD_AGENT_PARENT_ENV", None)
+            else:
+                os.environ["CFD_AGENT_PARENT_ENV"] = original_parent
+            if original_shared is None:
+                os.environ.pop("CFD_AGENT_SHARED_ENV", None)
+            else:
+                os.environ["CFD_AGENT_SHARED_ENV"] = original_shared
+
+        self.assertEqual(
+            output.stdout,
+            "parent|backend|command|command",
+        )
+
+    def test_local_subprocess_backend_reports_timeout_context(self) -> None:
+        """Timeout failures should include the executable, cwd, and timeout context."""
+        backend = LocalSubprocessHighFidelityExecutionBackend(
+            executable=sys.executable,
+            command_builder=lambda **kwargs: SolverCommand(
+                executable=kwargs["executable"],
+                arguments=[
+                    "-c",
+                    (
+                        "import sys, time; "
+                        "sys.stdout.write('starting'); "
+                        "sys.stdout.flush(); "
+                        "time.sleep(0.5)"
+                    ),
+                ],
+                working_directory=kwargs["working_directory"],
+                timeout_seconds=0.1,
+                environment=kwargs["environment"],
+            ),
+            result_parser=lambda *args, **kwargs: None,
+        )
+        command = backend.build_command(
+            analysis_id="analysis-timeout",
+            request=make_request(),
+            anchor_requests=[],
+        )
+
+        with self.assertRaises(SolverExecutionError) as context:
+            backend.execute_subprocess(command)
+
+        message = str(context.exception)
+        self.assertIn("subprocess backend failed", message)
+        self.assertIn("timeout_seconds=0.1", message)
+        self.assertIn("cwd=", message)
+        self.assertIn(sys.executable, message)
+        self.assertTrue(context.exception.timed_out)
+        self.assertEqual(context.exception.timeout_seconds, 0.1)

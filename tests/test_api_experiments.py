@@ -94,3 +94,36 @@ class ExperimentApiTests(unittest.TestCase):
             report = ExperimentReportArtifact.model_validate(report_response.json())
             self.assertEqual(report.analysis_id, created_state.analysis_id)
             self.assertIn(created_state.analysis_id, report.markdown)
+
+    def test_api_rejects_unsafe_request_paths_in_hardened_mode(self) -> None:
+        """Hardened API mode should reject request-controlled paths outside the allowlist."""
+        request = make_request()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            allowed_input = root / "allowed_inputs"
+            allowed_output = root / "allowed_outputs"
+            allowed_input.mkdir()
+            allowed_output.mkdir()
+            outside_output = root / "outside_outputs" / "hf_runs"
+            settings = AppSettings(
+                storage_root=root / "artifacts",
+                database_url=f"sqlite:///{(root / 'cfd_agent.db').as_posix()}",
+                allow_trusted_local_paths=False,
+                allowed_input_roots=[allowed_input],
+                allowed_output_roots=[allowed_output],
+            )
+            client = TestClient(create_app(settings=settings))
+            hardened_request = request.model_copy(
+                update={
+                    "hf_solver": SolverSpec(
+                        fidelity=Fidelity.HIGH,
+                        adapter_name="mock-hf",
+                        settings={"work_root": str(outside_output)},
+                    )
+                }
+            )
+
+            response = client.post("/experiments", json=hardened_request.model_dump(mode="json"))
+
+            self.assertEqual(response.status_code, 422)
+            self.assertIn("hf_solver.settings['work_root']", response.json()["detail"])

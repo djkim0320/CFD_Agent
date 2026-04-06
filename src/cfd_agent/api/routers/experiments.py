@@ -11,6 +11,7 @@ from cfd_agent.domain import (
     ExperimentStatusView,
 )
 from cfd_agent.orchestration import AnalysisOrchestrator
+from cfd_agent.path_policy import UnsafeRequestPathError
 
 router = APIRouter(prefix="/experiments", tags=["experiments"])
 
@@ -21,7 +22,10 @@ def create_experiment(
     orchestrator: AnalysisOrchestrator = Depends(get_orchestrator),
 ) -> ExperimentState:
     """Run one experiment end to end and persist the final state."""
-    return orchestrator.execute_experiment(payload)
+    try:
+        return orchestrator.execute_experiment(payload)
+    except UnsafeRequestPathError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
 @router.get("/{analysis_id}", response_model=ExperimentState)

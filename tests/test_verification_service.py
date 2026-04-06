@@ -22,10 +22,10 @@ from cfd_agent.fusion import CorrectionModelService
 from cfd_agent.low_fidelity import LowFidelitySweepService
 from cfd_agent.solvers import MockHighFidelitySolver, MockLowFidelitySolver
 from cfd_agent.verification import (
+    AssessmentVerificationService,
     AdaptiveAnchorScoringConfig,
     VerificationDecision,
     VerificationPolicyConfig,
-    VerificationService,
 )
 
 
@@ -127,7 +127,7 @@ class VerificationServiceTests(unittest.TestCase):
             high_fidelity_anchor_results=hf_result.anchor_results,
         )
 
-        assessment = VerificationService(
+        assessment = AssessmentVerificationService(
             policy=VerificationPolicyConfig(min_interval_coverage=0.6),
         ).evaluate(
             analysis_id=analysis_id,
@@ -183,7 +183,7 @@ class VerificationServiceTests(unittest.TestCase):
             high_fidelity_anchor_results=hf_result.anchor_results,
         )
 
-        assessment = VerificationService(
+        assessment = AssessmentVerificationService(
             policy=VerificationPolicyConfig(
                 min_interval_coverage=1.0,
                 max_prediction_std=CoefficientThresholds(cl=1e-6, cd=1e-6, cm=1e-6),
@@ -244,7 +244,7 @@ class VerificationServiceTests(unittest.TestCase):
         failed_run = low_fidelity_result.raw_solver_result.solver_runs[0].model_copy(
             update={"status": SolverRunStatus.FAILED, "error_message": "synthetic convergence failure"}
         )
-        assessment = VerificationService().evaluate(
+        assessment = AssessmentVerificationService().evaluate(
             analysis_id=analysis_id,
             request=request,
             low_fidelity_result=low_fidelity_result,

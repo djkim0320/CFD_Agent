@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+import sys
 
 from cfd_agent.domain import (
     AirfoilGeometryParameters,
@@ -35,6 +36,7 @@ from cfd_agent.solvers import (
     collect_solver_adapter_statuses,
     parse_su2_history_record,
     SolverCommand,
+    SolverExecutionError,
     parse_xfoil_polar_records,
 )
 from cfd_agent.storage import InMemoryAnalysisRepository
@@ -96,6 +98,51 @@ class RealSolverPathTests(unittest.TestCase):
                 duration_seconds=0.25,
             )
 
+    class FakeXfoilLowFidelitySolver(XfoilLowFidelitySolver):
+        """XFOIL test double that writes a deterministic polar into the working directory."""
+
+        def __init__(self, *, fail: bool = False) -> None:
+            super().__init__(executable_path="fake-xfoil")
+            self._fail = fail
+            self.working_directories: list[Path] = []
+
+        def ensure_enabled(self) -> None:
+            """Bypass environment gating for focused unit tests."""
+            return
+
+        def execute_command(self, command: SolverCommand) -> CapturedProcessOutput:
+            working_directory = Path(str(command.working_directory)).resolve()
+            self.working_directories.append(working_directory)
+            if self._fail:
+                raise SolverExecutionError(
+                    "synthetic xfoil failure",
+                    command=command,
+                    return_code=2,
+                    stdout="synthetic xfoil stdout",
+                    stderr="synthetic xfoil stderr",
+                )
+
+            (working_directory / "xfoil_polar.txt").write_text(
+                (
+                    "aoa_deg,cl,cd,cm\n"
+                    "-4.0,-0.24,0.012,-0.030\n"
+                    "-2.0,-0.10,0.010,-0.035\n"
+                    "0.0,0.05,0.009,-0.040\n"
+                    "2.0,0.20,0.010,-0.045\n"
+                    "4.0,0.36,0.013,-0.050\n"
+                    "6.0,0.48,0.018,-0.055\n"
+                    "8.0,0.55,0.028,-0.060\n"
+                ),
+                encoding="utf-8",
+            )
+            return CapturedProcessOutput(
+                command=command,
+                return_code=0,
+                stdout="synthetic xfoil stdout",
+                stderr="synthetic xfoil stderr",
+                duration_seconds=0.2,
+            )
+
     def test_parse_xfoil_polar_records_from_standard_table(self) -> None:
         """XFOIL polar tables should parse into normalized records."""
         text = """
@@ -114,6 +161,35 @@ class RealSolverPathTests(unittest.TestCase):
         self.assertAlmostEqual(records[1].aoa_deg, 0.0)
         self.assertAlmostEqual(records[2].cl, 0.4520)
         self.assertAlmostEqual(records[0].cm, -0.0410)
+
+    def test_xfoil_uses_shared_subprocess_error_path(self) -> None:
+        """Real adapter subprocess helpers should surface actionable diagnostics consistently."""
+        solver = XfoilLowFidelitySolver(executable_path=sys.executable)
+        solver.ensure_enabled = lambda: None
+        with tempfile.TemporaryDirectory() as temp_dir:
+            command = SolverCommand(
+                executable=sys.executable,
+                arguments=[
+                    "-c",
+                    (
+                        "import sys; "
+                        "sys.stdout.write('adapter stdout'); "
+                        "sys.stderr.write('adapter stderr'); "
+                        "raise SystemExit(4)"
+                    ),
+                ],
+                working_directory=temp_dir,
+            )
+
+            with self.assertRaises(SolverExecutionError) as context:
+                solver.execute_command(command)
+
+        message = str(context.exception)
+        self.assertIn("xfoil subprocess failed", message)
+        self.assertIn("return_code=4", message)
+        self.assertIn(f"cwd={temp_dir}", message)
+        self.assertIn("stderr=adapter stderr", message)
+        self.assertIn("stdout=adapter stdout", message)
 
     def test_parse_su2_history_record_from_csv(self) -> None:
         """SU2 history CSV rows should parse using common coefficient headers."""
@@ -274,6 +350,50 @@ class RealSolverPathTests(unittest.TestCase):
             self.assertEqual(len(succeeded_runs), 1)
             self.assertTrue(Path(failed_runs[0].artifacts_uri).exists())
             self.assertIn("synthetic su2 failure", failed_runs[0].error_message or "")
+
+    def test_xfoil_persistent_work_root_preserves_artifacts(self) -> None:
+        """Configured XFOIL work roots should keep reproducible artifacts after the run."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            work_root = temp_root / "lf_cases"
+            request = make_request().model_copy(
+                update={
+                    "lf_solver": SolverSpec(
+                        fidelity=Fidelity.LOW,
+                        adapter_name="xfoil",
+                        settings={"work_root": str(work_root)},
+                    )
+                }
+            )
+
+            solver = self.FakeXfoilLowFidelitySolver()
+            result = solver.run_sweep("analysis-test", request)
+
+            artifact_path = Path(str(result.solver_runs[0].artifacts_uri))
+            self.assertTrue(artifact_path.exists())
+            self.assertTrue(artifact_path.resolve().is_relative_to(work_root.resolve()))
+            self.assertTrue((artifact_path / "xfoil.in").exists())
+            self.assertTrue((artifact_path / "xfoil_polar.txt").exists())
+            self.assertTrue((artifact_path / "stdout.txt").exists())
+            self.assertTrue((artifact_path / "stderr.txt").exists())
+
+    def test_xfoil_temp_mode_keeps_lightweight_behavior(self) -> None:
+        """Without a configured work root, XFOIL should not attach a persistent artifact path."""
+        request = make_request().model_copy(
+            update={
+                "lf_solver": SolverSpec(
+                    fidelity=Fidelity.LOW,
+                    adapter_name="xfoil",
+                )
+            }
+        )
+
+        solver = self.FakeXfoilLowFidelitySolver()
+        result = solver.run_sweep("analysis-test", request)
+
+        self.assertIsNone(result.solver_runs[0].artifacts_uri)
+        self.assertEqual(len(solver.working_directories), 1)
+        self.assertFalse(solver.working_directories[0].exists())
 
     def test_hf_runner_persists_su2_artifacts_and_selection_metadata(self) -> None:
         """The HF workflow should keep stable SU2 artifacts and traceable anchor metadata."""

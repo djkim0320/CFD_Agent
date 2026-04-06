@@ -36,6 +36,7 @@ MODULES = [
     "cfd_agent.orchestration.prompts",
     "cfd_agent.orchestration.service",
     "cfd_agent.orchestration.tools",
+    "cfd_agent.path_policy",
     "cfd_agent.settings",
     "cfd_agent.schemas",
     "cfd_agent.schemas.analyses",
@@ -76,9 +77,12 @@ class ImportSmokeTests(unittest.TestCase):
                 self.assertIsNotNone(module)
 
     def test_verification_aliases_expose_runtime_and_assessment_paths(self) -> None:
-        """Verification package should expose explicit runtime and compatibility aliases."""
+        """Verification package should make the runtime verifier the canonical default."""
         verification = importlib.import_module("cfd_agent.verification")
+        compatibility = importlib.import_module("cfd_agent.verification.service")
 
         self.assertIs(verification.RuntimeVerificationService, verification.StructuredVerificationService)
+        self.assertIs(verification.VerificationService, verification.RuntimeVerificationService)
+        self.assertIs(verification.VerificationWorkflow, verification.RuntimeVerificationWorkflow)
         self.assertIsNotNone(verification.AssessmentVerificationService)
-        self.assertIsNotNone(verification.VerificationService)
+        self.assertIs(verification.AssessmentVerificationService, compatibility.VerificationService)

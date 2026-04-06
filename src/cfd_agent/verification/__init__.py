@@ -1,7 +1,8 @@
 """Verification package exports.
 
-Application orchestration should use `RuntimeVerificationService` and
-`RuntimeVerificationWorkflow`, which are provided by `policy_impl`.
+`VerificationService` and `VerificationWorkflow` now resolve to the canonical
+runtime verifier used by orchestration. `RuntimeVerificationService` and
+`RuntimeVerificationWorkflow` remain as explicit aliases.
 
 `AssessmentVerificationService` and `AssessmentVerificationWorkflow` are
 compatibility surfaces for callers that need the `VerificationAssessment`
@@ -39,8 +40,8 @@ from cfd_agent.verification.service import (
 
 StructuredVerificationService = RuntimeVerificationService
 StructuredVerificationWorkflow = RuntimeVerificationWorkflow
-VerificationService = AssessmentVerificationService
-VerificationWorkflow = AssessmentVerificationWorkflow
+VerificationService = RuntimeVerificationService
+VerificationWorkflow = RuntimeVerificationWorkflow
 
 __all__ = [
     "AdaptiveHighFidelityRefinementService",

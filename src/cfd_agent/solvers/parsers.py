@@ -142,6 +142,7 @@ def build_low_fidelity_result(
     records: Sequence[ParsedPolarRecord],
     wall_time_seconds: float,
     captured_output: CapturedProcessOutput | None = None,
+    artifacts_uri: str | None = None,
 ) -> SolverAdapterResult:
     """Build the normalized LF result schema from parsed aerodynamic records."""
     run_id = f"{analysis_id}-{solver_name}-lf-sweep"
@@ -164,6 +165,7 @@ def build_low_fidelity_result(
         status=SolverRunStatus.SUCCEEDED,
         condition=None,
         wall_time_seconds=wall_time_seconds,
+        artifacts_uri=artifacts_uri,
         settings_snapshot=request.lf_solver.settings,
     )
 

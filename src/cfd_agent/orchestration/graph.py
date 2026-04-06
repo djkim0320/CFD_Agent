@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from cfd_agent.domain import (
+    AnalysisRequest,
     AdaptiveAnchorCandidate,
     ExperimentResult,
     ExperimentState,
@@ -63,6 +64,7 @@ class ExperimentWorkflowGraph:
         vf_surrogate_factory: Callable[[], VariableFidelitySurrogate],
         fidelity_indicator_service: DynamicFidelityIndicatorService,
         verification_service: RuntimeVerificationService,
+        request_validator: Callable[[AnalysisRequest], None] | None = None,
     ) -> None:
         self._repository = repository
         self._requirement_parser = requirement_parser
@@ -77,6 +79,7 @@ class ExperimentWorkflowGraph:
         self._vf_surrogate_factory = vf_surrogate_factory
         self._fidelity_indicator_service = fidelity_indicator_service
         self._verification_service = verification_service
+        self._request_validator = request_validator
 
     def invoke(self, workflow_input: ExperimentWorkflowInput) -> ExperimentWorkflowSnapshot:
         """Run the deterministic workflow and return a serializable snapshot."""
@@ -137,6 +140,8 @@ class ExperimentWorkflowGraph:
                 structured_request=workflow_input.structured_request,
             )
         )
+        if self._request_validator is not None:
+            self._request_validator(parsing.analysis_request)
         planning = self._workflow_planner.run(
             WorkflowPlanningRequest(analysis_request=parsing.analysis_request)
         )
