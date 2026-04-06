@@ -30,14 +30,17 @@ from cfd_agent.settings import AppSettings, LLMBackend
 
 
 DEFAULT_WORKFLOW_NODES = [
-    "parse_request",
+    "parse_spec",
+    "build_fidelity_ladder",
     "run_lf_sweep",
     "detect_regimes",
-    "select_initial_hf_anchors",
+    "choose_initial_hf",
     "run_hf",
-    "fit_correction",
+    "fit_vf_surrogate",
+    "optimize_surrogate",
+    "score_candidates",
+    "choose_batch_infill",
     "verify",
-    "select_more_hf_if_needed",
     "finalize_report",
 ]
 
@@ -95,8 +98,8 @@ class MockExperimentLLMClient:
             planned_nodes=list(DEFAULT_WORKFLOW_NODES),
             supports_adaptive_refinement=True,
             summary=(
-                "Run an LF sweep, seed HF anchors, fit an additive correction model, "
-                f"and iterate verification/adaptive refinement for up to {max_iterations} rounds."
+                "Run an LF sweep, seed HF anchors, fit a variable-fidelity surrogate, optimize on the corrected surrogate, "
+                f"and iterate candidate scoring, batch infill, and verification for up to {max_iterations} rounds."
             ),
         )
 

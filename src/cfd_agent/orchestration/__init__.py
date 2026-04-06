@@ -7,6 +7,7 @@ from cfd_agent.orchestration.llm import (
     OpenAIExperimentLLMClient,
     build_llm_client,
 )
+from cfd_agent.orchestration.optimization import SurrogateOptimizationService
 from cfd_agent.orchestration.models import (
     ExperimentWorkflowInput,
     ExperimentWorkflowSnapshot,
@@ -35,6 +36,7 @@ __all__ = [
     "GeneratedExperimentReport",
     "MockExperimentLLMClient",
     "OpenAIExperimentLLMClient",
+    "SurrogateOptimizationService",
     "ReportGenerationRequest",
     "ReportGeneratorTool",
     "RequirementParseSource",

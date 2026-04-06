@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Sequence
+from uuid import uuid4
 
 from cfd_agent.domain import (
     AerodynamicCoefficients,
@@ -66,21 +67,24 @@ class Su2HighFidelitySolver(SubprocessSolverAdapter, HighFidelitySolver):
         points: list[PolarPoint] = []
         run_records: list[SolverRunMetadata] = []
         anchor_results: list[HFAnchorResult] = []
-
-        with tempfile.TemporaryDirectory(prefix="cfd-agent-su2-") as temp_dir:
-            base_directory = Path(temp_dir)
-            for index, anchor_request in enumerate(anchor_requests):
-                case_directory = base_directory / f"anchor_{index:03d}"
-                case_directory.mkdir(parents=True, exist_ok=True)
-                config_path = case_directory / "config.cfg"
-                history_path = case_directory / history_filename
-                self._write_case_config(
-                    template_path=template_path,
-                    request=request,
-                    anchor_request=anchor_request,
-                    config_path=config_path,
-                    history_filename=history_filename,
-                )
+        base_directory = self._prepare_batch_directory(
+            analysis_id=analysis_id,
+            request=request,
+        )
+        for index, anchor_request in enumerate(anchor_requests):
+            case_directory = base_directory / f"anchor_{index:03d}"
+            case_directory.mkdir(parents=True, exist_ok=True)
+            config_path = case_directory / "config.cfg"
+            history_path = case_directory / history_filename
+            self._write_case_config(
+                template_path=template_path,
+                request=request,
+                anchor_request=anchor_request,
+                config_path=config_path,
+                history_filename=history_filename,
+            )
+            run_id = f"{analysis_id}-{self.name}-hf-{index:03d}"
+            try:
                 command = self.build_command(
                     request=request,
                     anchor_request=anchor_request,
@@ -97,46 +101,63 @@ class Su2HighFidelitySolver(SubprocessSolverAdapter, HighFidelitySolver):
                     history_path.read_text(encoding="utf-8"),
                     aoa_deg=anchor_request.condition.aoa_deg,
                 )
-                run_id = f"{analysis_id}-{self.name}-hf-{index:03d}"
-                point = PolarPoint(
-                    condition=anchor_request.condition,
-                    coefficients=AerodynamicCoefficients(
-                        cl=record.cl,
-                        cd=record.cd,
-                        cm=record.cm,
-                    ),
-                    source=SampleSource.HIGH_FIDELITY,
-                    run_id=run_id,
-                )
-                run_metadata = SolverRunMetadata(
-                    run_id=run_id,
-                    analysis_id=analysis_id,
-                    solver_name=self.name,
-                    solver_version=self.version,
-                    fidelity=Fidelity.HIGH,
-                    status=SolverRunStatus.SUCCEEDED,
-                    condition=anchor_request.condition,
-                    iteration_index=anchor_request.iteration_index,
-                    wall_time_seconds=process_output.duration_seconds,
-                    artifacts_uri=str(case_directory),
-                    settings_snapshot=request.hf_solver.settings,
-                )
-                points.append(point)
-                run_records.append(run_metadata)
-                anchor_results.append(
-                    HFAnchorResult(
-                        anchor_request=anchor_request,
-                        run_metadata=run_metadata,
-                        polar_point=point,
+            except Exception as exc:
+                run_records.append(
+                    SolverRunMetadata(
+                        run_id=run_id,
+                        analysis_id=analysis_id,
+                        solver_name=self.name,
+                        solver_version=self.version,
+                        fidelity=Fidelity.HIGH,
+                        status=SolverRunStatus.FAILED,
+                        condition=anchor_request.condition,
+                        iteration_index=anchor_request.iteration_index,
+                        artifacts_uri=str(case_directory),
+                        error_message=str(exc),
+                        settings_snapshot=request.hf_solver.settings,
                     )
                 )
+                continue
+
+            point = PolarPoint(
+                condition=anchor_request.condition,
+                coefficients=AerodynamicCoefficients(
+                    cl=record.cl,
+                    cd=record.cd,
+                    cm=record.cm,
+                ),
+                source=SampleSource.HIGH_FIDELITY,
+                run_id=run_id,
+            )
+            run_metadata = SolverRunMetadata(
+                run_id=run_id,
+                analysis_id=analysis_id,
+                solver_name=self.name,
+                solver_version=self.version,
+                fidelity=Fidelity.HIGH,
+                status=SolverRunStatus.SUCCEEDED,
+                condition=anchor_request.condition,
+                iteration_index=anchor_request.iteration_index,
+                wall_time_seconds=process_output.duration_seconds,
+                artifacts_uri=str(case_directory),
+                settings_snapshot=request.hf_solver.settings,
+            )
+            points.append(point)
+            run_records.append(run_metadata)
+            anchor_results.append(
+                HFAnchorResult(
+                    anchor_request=anchor_request,
+                    run_metadata=run_metadata,
+                    polar_point=point,
+                )
+            )
 
         return SolverAdapterResult(
             solver_name=self.name,
             solver_version=self.version,
             fidelity=Fidelity.HIGH,
             source=SampleSource.HIGH_FIDELITY,
-            requested_aoa_deg=[anchor.condition.aoa_deg for anchor in anchor_requests],
+            requested_aoa_deg=[point.condition.aoa_deg for point in points],
             polar_curve=PolarCurve(
                 source=SampleSource.HIGH_FIDELITY,
                 label=f"{self.name} anchors",
@@ -183,6 +204,24 @@ class Su2HighFidelitySolver(SubprocessSolverAdapter, HighFidelitySolver):
             working_directory=str(working_directory),
             timeout_seconds=timeout_seconds,
         )
+
+    @staticmethod
+    def _prepare_batch_directory(
+        *,
+        analysis_id: str,
+        request: AnalysisRequest,
+    ) -> Path:
+        """Return a persistent batch directory for one SU2 anchor execution call."""
+        configured_root = request.hf_solver.settings.get("work_root")
+        if configured_root is not None:
+            root = Path(str(configured_root)).expanduser().resolve()
+            root.mkdir(parents=True, exist_ok=True)
+            batch_directory = root / f"su2_batch_{uuid4().hex[:8]}"
+        else:
+            batch_directory = Path(tempfile.mkdtemp(prefix=f"cfd-agent-su2-{analysis_id}-"))
+
+        batch_directory.mkdir(parents=True, exist_ok=True)
+        return batch_directory
 
     @staticmethod
     def _resolve_template_path(request: AnalysisRequest) -> Path:

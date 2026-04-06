@@ -10,8 +10,12 @@ from cfd_agent.domain import (
     ExperimentStatus,
     ExperimentStatusView,
 )
-from cfd_agent.fusion import CorrectionModelService
+from cfd_agent.fusion import (
+    AdditiveDiscrepancyGaussianProcessSurrogate,
+    CorrectionModelService,
+)
 from cfd_agent.high_fidelity import (
+    BatchInfillSelector,
     HighFidelityRunner,
     InitialHighFidelityAnchorSelector,
     build_high_fidelity_execution_backend,
@@ -25,6 +29,7 @@ from cfd_agent.orchestration.models import (
     RequirementParsingRequest,
     WorkflowPlanningRequest,
 )
+from cfd_agent.orchestration.optimization import SurrogateOptimizationService
 from cfd_agent.orchestration.tools import (
     ReportGeneratorTool,
     RequirementParserTool,
@@ -38,7 +43,7 @@ from cfd_agent.storage import (
     build_experiment_tracker,
 )
 from cfd_agent.settings import AppSettings, get_settings
-from cfd_agent.verification import RuntimeVerificationService
+from cfd_agent.verification import DynamicFidelityIndicatorService, RuntimeVerificationService
 
 
 class AnalysisOrchestrator:
@@ -68,7 +73,7 @@ class AnalysisOrchestrator:
         state = ExperimentState(
             request=parsing.analysis_request,
             status=ExperimentStatus.PLANNED,
-            current_stage="parse_request",
+            current_stage="parse_spec",
             planned_stages=planning.planned_nodes,
             notes=[parsing.summary, planning.summary],
         )
@@ -156,6 +161,7 @@ def build_default_orchestrator(
         report_generator=report_generator,
         low_fidelity_service=LowFidelitySweepService(RoutedLowFidelitySolver(resolved_settings)),
         high_fidelity_selector=InitialHighFidelityAnchorSelector(),
+        batch_infill_selector=BatchInfillSelector(),
         high_fidelity_runner=HighFidelityRunner(
             repository=repo,
             backend=build_high_fidelity_execution_backend(
@@ -164,6 +170,9 @@ def build_default_orchestrator(
             ),
         ),
         correction_service=CorrectionModelService(),
+        surrogate_optimization_service=SurrogateOptimizationService(),
+        vf_surrogate_factory=AdditiveDiscrepancyGaussianProcessSurrogate,
+        fidelity_indicator_service=DynamicFidelityIndicatorService(),
         verification_service=RuntimeVerificationService(),
     )
     return AnalysisOrchestrator(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeFloat, PositiveFloat, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeFloat, NonNegativeInt, PositiveFloat, PositiveInt
 
 from cfd_agent.domain import PolarCurve, PolarPoint
 from cfd_agent.solvers import SolverAdapterResult
@@ -37,6 +37,8 @@ class RegimeDetectionConfig(BaseModel):
     stall_drag_slope_limit: NonNegativeFloat = 0.0015
     stall_curvature_limit: NonNegativeFloat = 0.01
     min_candidate_separation_deg: PositiveFloat = 2.0
+    transition_region_neighbor_count_each_side: NonNegativeInt = 1
+    include_linear_region_boundary_candidates: bool = True
 
 
 class LowFidelityFeaturePoint(BaseModel):
@@ -63,6 +65,21 @@ class LowFidelityFeaturePoint(BaseModel):
         return self.raw_point.condition.aoa_deg
 
 
+class LowFidelityCandidatePoint(BaseModel):
+    """Reusable LF-derived adaptive-sampling candidate for later HF scoring."""
+
+    model_config = MODEL_CONFIG
+
+    feature_point: LowFidelityFeaturePoint
+    lf_priority_hint: NonNegativeFloat = 0.0
+    reasons: list[str] = Field(default_factory=list)
+
+    @property
+    def aoa_deg(self) -> float:
+        """Return the candidate angle of attack."""
+        return self.feature_point.aoa_deg
+
+
 class LowFidelityRegimeSummary(BaseModel):
     """Aggregated LF regime annotations for downstream anchor selection."""
 
@@ -72,8 +89,11 @@ class LowFidelityRegimeSummary(BaseModel):
     linear_region_start_aoa_deg: float
     linear_region_end_aoa_deg: float
     nonlinear_onset_candidates_aoa_deg: list[float] = Field(default_factory=list)
+    nonlinear_region_aoa_deg: list[float] = Field(default_factory=list)
     stall_onset_candidates_aoa_deg: list[float] = Field(default_factory=list)
+    near_stall_region_aoa_deg: list[float] = Field(default_factory=list)
     anchor_seed_candidates_aoa_deg: list[float] = Field(default_factory=list)
+    candidate_pool_aoa_deg: list[float] = Field(default_factory=list)
     positive_nonlinear_onset_aoa_deg: float | None = None
     negative_nonlinear_onset_aoa_deg: float | None = None
     positive_stall_onset_aoa_deg: float | None = None
@@ -90,5 +110,6 @@ class LowFidelitySweepResult(BaseModel):
     raw_solver_result: SolverAdapterResult
     raw_polar_curve: PolarCurve
     feature_points: list[LowFidelityFeaturePoint] = Field(default_factory=list)
+    candidate_pool: list[LowFidelityCandidatePoint] = Field(default_factory=list)
     regime_summary: LowFidelityRegimeSummary
     detection_config: RegimeDetectionConfig

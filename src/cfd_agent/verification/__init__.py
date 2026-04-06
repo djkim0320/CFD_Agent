@@ -13,10 +13,16 @@ from cfd_agent.verification.benchmark import (
     HoldoutBenchmarkReport,
     HoldoutBenchmarkService,
 )
+from cfd_agent.verification.fidelity import (
+    DynamicFidelityIndicatorService,
+    FidelityIndicatorService,
+)
 from cfd_agent.verification.models import (
     AdaptiveRefinementResult,
     AdaptiveAnchorCandidateScore,
     AdaptiveAnchorScoringConfig,
+    AnchorSelectionDecision,
+    CandidatePoint,
     VerificationAssessment,
     VerificationDecision,
     VerificationPolicyConfig,
@@ -43,6 +49,10 @@ __all__ = [
     "AdaptiveAnchorCandidateScore",
     "AdaptiveAnchorScoringConfig",
     "AdaptiveRefinementResult",
+    "AnchorSelectionDecision",
+    "CandidatePoint",
+    "DynamicFidelityIndicatorService",
+    "FidelityIndicatorService",
     "HoldoutBenchmarkPoint",
     "HoldoutBenchmarkReport",
     "HoldoutBenchmarkService",

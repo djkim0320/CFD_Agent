@@ -6,7 +6,6 @@ This module is the application execution path used by orchestration.
 from __future__ import annotations
 
 from math import sqrt
-from statistics import mean
 from typing import Sequence
 
 from cfd_agent.domain import (
@@ -20,18 +19,25 @@ from cfd_agent.domain import (
     CorrectedPolarPoint,
     HFAnchorRequest,
     HFAnchorResult,
-    PolarPoint,
     SolverRunStatus,
+    VerificationRegion,
     VerificationReport,
     VerificationStatus,
     WorkflowPlan,
 )
-from cfd_agent.low_fidelity import LowFidelityFeaturePoint, LowFidelitySweepResult
-from cfd_agent.verification.models import AdaptiveRefinementResult
+from cfd_agent.low_fidelity import LowFidelitySweepResult
+from cfd_agent.verification.fidelity import DynamicFidelityIndicatorService
+from cfd_agent.verification.models import AdaptiveRefinementResult, AnchorSelectionDecision
 
 
 class AdaptiveHighFidelityRefinementService:
     """Score AoA candidates and propose the next HF anchor evaluations."""
+
+    def __init__(
+        self,
+        indicator_service: DynamicFidelityIndicatorService | None = None,
+    ) -> None:
+        self._indicator_service = indicator_service or DynamicFidelityIndicatorService()
 
     def propose(
         self,
@@ -59,72 +65,32 @@ class AdaptiveHighFidelityRefinementService:
         selection_limit = refinement_policy.proposal_count
         if budget_remaining is not None:
             selection_limit = min(selection_limit, max(budget_remaining, 0))
-
-        low_fidelity_by_aoa = {
-            round(point.condition.aoa_deg, 8): point for point in low_fidelity_result.raw_polar_curve.points
-        }
-        low_fidelity_feature_by_aoa = {
-            round(feature_point.aoa_deg, 8): feature_point for feature_point in low_fidelity_result.feature_points
-        }
-
-        ranked_candidates: list[AdaptiveAnchorCandidate] = []
-        for corrected_point in sorted(corrected_polar.points, key=lambda item: item.condition.aoa_deg):
-            aoa_value = round(corrected_point.condition.aoa_deg, 8)
-            if self._is_too_close(
-                aoa_deg=aoa_value,
-                occupied_aoa_deg=existing_anchor_aoa_deg,
-                min_spacing_deg=refinement_policy.min_spacing_deg,
-            ):
-                continue
-
-            low_fidelity_point = low_fidelity_by_aoa.get(aoa_value)
-            feature_point = low_fidelity_feature_by_aoa.get(aoa_value)
-            if low_fidelity_point is None or feature_point is None:
-                continue
-
-            ranked_candidates.append(
-                self._build_candidate(
-                    corrected_point=corrected_point,
-                    low_fidelity_point=low_fidelity_point,
-                    feature_point=feature_point,
-                    request=request,
-                    active_constraints=active_constraint_list,
-                )
-            )
-
-        ranked_candidates.sort(
-            key=lambda candidate: (
-                candidate.total_score,
-                candidate.uncertainty_score,
-                candidate.estimated_discrepancy_score,
-                candidate.regime_transition_score,
-                candidate.constraint_score,
-                abs(candidate.aoa_deg),
-            ),
-            reverse=True,
+        ranked_decisions = self._indicator_service.rank_candidates(
+            request=request,
+            low_fidelity_result=low_fidelity_result,
+            corrected_polar=corrected_polar,
+            occupied_aoa_deg=existing_anchor_aoa_deg,
+            active_constraints=active_constraint_list,
+            selection_limit=selection_limit,
         )
 
-        selected_anchor_requests: list[HFAnchorRequest] = []
-        occupied_aoa_deg = [*existing_anchor_aoa_deg]
-        for candidate in ranked_candidates:
-            if len(selected_anchor_requests) >= selection_limit:
-                break
-            if self._is_too_close(
-                aoa_deg=candidate.aoa_deg,
-                occupied_aoa_deg=occupied_aoa_deg,
-                min_spacing_deg=refinement_policy.min_spacing_deg,
-            ):
-                continue
-
-            occupied_aoa_deg.append(candidate.aoa_deg)
-            selected_anchor_requests.append(
-                HFAnchorRequest(
-                    analysis_id=analysis_id,
-                    condition=request.operating_point.model_copy(update={"aoa_deg": candidate.aoa_deg}),
-                    iteration_index=current_iteration + 1,
-                    selection_reason="adaptive_refinement:" + ",".join(candidate.reasons),
-                )
+        selected_anchor_requests = [
+            HFAnchorRequest(
+                analysis_id=analysis_id,
+                condition=request.operating_point.model_copy(update={"aoa_deg": decision.candidate.condition.aoa_deg}),
+                iteration_index=current_iteration + 1,
+                selection_score=decision.total_score,
+                selection_rationale=list(decision.rationale),
+                source_policy_name="dynamic_fidelity_indicator",
+                selection_reason="adaptive_refinement:" + decision.rationale_summary,
             )
+            for decision in ranked_decisions
+            if decision.selected
+        ]
+        ranked_candidates = [
+            self._decision_to_candidate(decision)
+            for decision in ranked_decisions
+        ]
 
         return AdaptiveRefinementResult(
             analysis_id=analysis_id,
@@ -136,142 +102,18 @@ class AdaptiveHighFidelityRefinementService:
             ],
         )
 
-    def _build_candidate(
-        self,
-        *,
-        corrected_point: CorrectedPolarPoint,
-        low_fidelity_point: PolarPoint,
-        feature_point: LowFidelityFeaturePoint,
-        request: AnalysisRequest,
-        active_constraints: Sequence[ActiveCoefficientConstraint],
-    ) -> AdaptiveAnchorCandidate:
-        """Score one candidate AoA using uncertainty, discrepancy, regime, and constraint signals."""
-        policy = request.verification_policy
-        refinement_policy = policy.adaptive_refinement
-        uncertainty_score = self._uncertainty_score(
-            uncertainty=corrected_point.uncertainty,
-            thresholds=policy.max_prediction_std,
-        )
-        discrepancy_score = self._discrepancy_score(
-            corrected_coefficients=corrected_point.corrected_coefficients,
-            low_fidelity_coefficients=low_fidelity_point.coefficients,
-            thresholds=policy.rmse_limit,
-        )
-        regime_transition_score = self._regime_transition_score(feature_point)
-        constraint_score = self._constraint_score(
-            corrected_point=corrected_point,
-            active_constraints=active_constraints,
-        )
-        total_score = (
-            refinement_policy.uncertainty_weight * uncertainty_score
-            + refinement_policy.discrepancy_weight * discrepancy_score
-            + refinement_policy.regime_transition_weight * regime_transition_score
-            + refinement_policy.constraint_weight * constraint_score
-        )
-
-        reasons: list[str] = []
-        if uncertainty_score > 1.0:
-            reasons.append("uncertainty")
-        if discrepancy_score > 1.0:
-            reasons.append("estimated_discrepancy")
-        if regime_transition_score > 0.0:
-            reasons.append("regime_transition")
-        if constraint_score > 0.0:
-            reasons.append("active_constraint")
-        if not reasons:
-            reasons.append("adaptive_priority")
-
+    @staticmethod
+    def _decision_to_candidate(decision: AnchorSelectionDecision) -> AdaptiveAnchorCandidate:
+        """Translate a fidelity-decision record back into the public candidate schema."""
         return AdaptiveAnchorCandidate(
-            aoa_deg=corrected_point.condition.aoa_deg,
-            total_score=max(total_score, 0.0),
-            uncertainty_score=max(uncertainty_score, 0.0),
-            estimated_discrepancy_score=max(discrepancy_score, 0.0),
-            regime_transition_score=max(regime_transition_score, 0.0),
-            constraint_score=max(constraint_score, 0.0),
-            reasons=reasons,
+            aoa_deg=decision.candidate.condition.aoa_deg,
+            total_score=decision.total_score,
+            uncertainty_score=decision.uncertainty_score,
+            estimated_discrepancy_score=decision.estimated_discrepancy_score,
+            regime_transition_score=decision.regime_transition_score,
+            constraint_score=decision.constraint_proximity_score,
+            reasons=list(decision.rationale),
         )
-
-    @staticmethod
-    def _uncertainty_score(
-        *,
-        uncertainty: AerodynamicCoefficientUncertainty,
-        thresholds: CoefficientThresholds,
-    ) -> float:
-        """Normalize predictive uncertainty against the configured thresholds."""
-        return mean(
-            [
-                uncertainty.cl_std / max(thresholds.cl, 1e-6),
-                uncertainty.cd_std / max(thresholds.cd, 1e-6),
-                uncertainty.cm_std / max(thresholds.cm, 1e-6),
-            ]
-        )
-
-    @staticmethod
-    def _discrepancy_score(
-        *,
-        corrected_coefficients: AerodynamicCoefficients,
-        low_fidelity_coefficients: AerodynamicCoefficients,
-        thresholds: CoefficientThresholds,
-    ) -> float:
-        """Estimate LF/HF discrepancy magnitude from the fitted correction signal."""
-        return mean(
-            [
-                abs(corrected_coefficients.cl - low_fidelity_coefficients.cl) / max(thresholds.cl, 1e-6),
-                abs(corrected_coefficients.cd - low_fidelity_coefficients.cd) / max(thresholds.cd, 1e-6),
-                abs(corrected_coefficients.cm - low_fidelity_coefficients.cm) / max(thresholds.cm, 1e-6),
-            ]
-        )
-
-    @staticmethod
-    def _regime_transition_score(feature_point: LowFidelityFeaturePoint) -> float:
-        """Prioritize candidate points near nonlinear or stall transitions."""
-        if feature_point.is_stall_candidate:
-            return 1.0
-        if feature_point.is_nonlinear_candidate:
-            return 0.75
-        if not feature_point.is_linear_region:
-            return 0.25
-        return 0.0
-
-    @staticmethod
-    def _constraint_score(
-        *,
-        corrected_point: CorrectedPolarPoint,
-        active_constraints: Sequence[ActiveCoefficientConstraint],
-    ) -> float:
-        """Bias candidate ranking toward active constraints when provided."""
-        if not active_constraints:
-            return 0.0
-
-        aoa_value = corrected_point.condition.aoa_deg
-        corrected_coefficients = corrected_point.corrected_coefficients
-        scores: list[float] = []
-        for constraint in active_constraints:
-            coefficient_value = float(getattr(corrected_coefficients, constraint.coefficient.value))
-            value_score = max(
-                0.0,
-                1.0 - abs(coefficient_value - constraint.target_value) / max(constraint.tolerance, 1e-6),
-            )
-            if constraint.aoa_deg is None:
-                scores.append(constraint.weight * value_score)
-                continue
-
-            aoa_score = max(
-                0.0,
-                1.0 - abs(aoa_value - constraint.aoa_deg) / max(constraint.tolerance, 1e-6),
-            )
-            scores.append(constraint.weight * max(value_score, aoa_score))
-        return max(scores, default=0.0)
-
-    @staticmethod
-    def _is_too_close(
-        *,
-        aoa_deg: float,
-        occupied_aoa_deg: Sequence[float],
-        min_spacing_deg: float,
-    ) -> bool:
-        """Return whether the candidate AoA is too close to existing or selected anchors."""
-        return any(abs(aoa_deg - occupied) < min_spacing_deg for occupied in occupied_aoa_deg)
 
 
 class VerificationService:
@@ -294,6 +136,7 @@ class VerificationService:
         holdout_anchor_results: Sequence[HFAnchorResult] | None = None,
         current_iteration: int = 0,
         active_constraints: Sequence[ActiveCoefficientConstraint] | None = None,
+        adaptive_refinement: AdaptiveRefinementResult | None = None,
     ) -> tuple[VerificationReport, AdaptiveRefinementResult | None]:
         """Return the verification report and any adaptive refinement proposal.
 
@@ -328,6 +171,11 @@ class VerificationService:
         )
         uncertainty_fraction = len(uncertainty_violation_aoa_deg) / max(len(corrected_polar.points), 1)
         uncertainty_ok = uncertainty_fraction <= policy.max_uncertainty_violation_fraction
+        suspicious_regions = self._build_suspicious_regions(
+            low_fidelity_result=low_fidelity_result,
+            corrected_polar=corrected_polar,
+            request=request,
+        )
 
         training_rmse, training_error_ok, training_failed_checks = self._evaluate_paired_rmse(
             corrected_polar=corrected_polar,
@@ -367,7 +215,8 @@ class VerificationService:
         if holdout_error_ok is False:
             failed_checks.append("holdout_error_threshold_exceeded")
 
-        proposal: AdaptiveRefinementResult | None = None
+        proposal: AdaptiveRefinementResult | None = adaptive_refinement
+        recommended_candidate_regions: list[VerificationRegion] = []
         if not solver_convergence_ok or not physical_sanity_ok:
             status = VerificationStatus.FAIL
         elif uncertainty_ok and training_error_ok is not False and holdout_error_ok is not False:
@@ -375,17 +224,19 @@ class VerificationService:
         else:
             can_refine = current_iteration < policy.max_iterations and refinement_budget_remaining > 0
             if can_refine:
-                proposal = self._refinement_service.propose(
-                    analysis_id=analysis_id,
-                    request=request,
-                    low_fidelity_result=low_fidelity_result,
-                    corrected_polar=corrected_polar,
-                    high_fidelity_anchor_results=high_fidelity_anchor_results,
-                    current_iteration=current_iteration,
-                    active_constraints=active_constraints,
-                    budget_remaining=refinement_budget_remaining,
-                )
+                if proposal is None:
+                    proposal = self._refinement_service.propose(
+                        analysis_id=analysis_id,
+                        request=request,
+                        low_fidelity_result=low_fidelity_result,
+                        corrected_polar=corrected_polar,
+                        high_fidelity_anchor_results=high_fidelity_anchor_results,
+                        current_iteration=current_iteration,
+                        active_constraints=active_constraints,
+                        budget_remaining=refinement_budget_remaining,
+                    )
                 if proposal.selected_anchor_requests:
+                    recommended_candidate_regions = self._build_recommended_candidate_regions(proposal)
                     status = VerificationStatus.NEEDS_MORE_HF
                 else:
                     failed_checks.append("no_refinement_candidates_available")
@@ -407,6 +258,8 @@ class VerificationService:
             holdout_error_ok=holdout_error_ok,
             holdout_evaluated_count=holdout_evaluated_count,
             uncertainty_violation_aoa_deg=uncertainty_violation_aoa_deg,
+            suspicious_regions=suspicious_regions,
+            recommended_candidate_regions=recommended_candidate_regions,
             refinement_budget_remaining=refinement_budget_remaining,
             failed_checks=failed_checks,
             recommended_next_anchor_aoa_deg=[
@@ -417,6 +270,7 @@ class VerificationService:
                 status=status,
                 failed_checks=failed_checks,
                 recommended_count=len(proposal.selected_anchor_requests) if proposal else 0,
+                suspicious_count=len(suspicious_regions),
             ),
         )
         return report, proposal
@@ -581,6 +435,133 @@ class VerificationService:
             )
         ]
 
+    def _build_suspicious_regions(
+        self,
+        *,
+        low_fidelity_result: LowFidelitySweepResult,
+        corrected_polar: CorrectedPolarCurve,
+        request: AnalysisRequest,
+    ) -> list[VerificationRegion]:
+        """Build typed suspicious regions around LF-identified transition candidates."""
+        corrected_points_by_aoa = {
+            round(point.condition.aoa_deg, 8): point for point in corrected_polar.points
+        }
+        suspicious_regions: list[VerificationRegion] = []
+        for candidate in low_fidelity_result.candidate_pool:
+            corrected_point = corrected_points_by_aoa.get(round(candidate.aoa_deg, 8))
+            if corrected_point is None:
+                continue
+
+            reasons = self._candidate_region_reasons(
+                candidate_reasons=candidate.reasons,
+                corrected_point=corrected_point,
+                request=request,
+            )
+            if not reasons:
+                continue
+
+            suspicious_regions.append(
+                VerificationRegion(
+                    aoa_deg=candidate.aoa_deg,
+                    region_kind=self._region_kind_from_reasons(candidate.reasons),
+                    severity=self._candidate_region_severity(
+                        lf_priority_hint=candidate.lf_priority_hint,
+                        corrected_point=corrected_point,
+                        request=request,
+                    ),
+                    reasons=reasons,
+                    recommended_for_hf=False,
+                )
+            )
+
+        suspicious_regions.sort(
+            key=lambda region: (-region.severity, abs(region.aoa_deg), region.aoa_deg)
+        )
+        return suspicious_regions
+
+    def _build_recommended_candidate_regions(
+        self,
+        proposal: AdaptiveRefinementResult,
+    ) -> list[VerificationRegion]:
+        """Translate selected adaptive anchors into typed candidate regions."""
+        candidate_by_aoa = {
+            round(candidate.aoa_deg, 8): candidate for candidate in proposal.ranked_candidates
+        }
+        recommended_regions: list[VerificationRegion] = []
+        for anchor_request in proposal.selected_anchor_requests:
+            matched_candidate = candidate_by_aoa.get(round(anchor_request.condition.aoa_deg, 8))
+            reasons = list(anchor_request.selection_rationale or [anchor_request.selection_reason])
+            severity = anchor_request.selection_score
+            if matched_candidate is not None and severity <= 0.0:
+                severity = matched_candidate.total_score
+            recommended_regions.append(
+                VerificationRegion(
+                    aoa_deg=anchor_request.condition.aoa_deg,
+                    region_kind=self._region_kind_from_reasons(reasons),
+                    severity=max(severity, 0.0),
+                    reasons=reasons,
+                    recommended_for_hf=True,
+                )
+            )
+        recommended_regions.sort(
+            key=lambda region: (-region.severity, abs(region.aoa_deg), region.aoa_deg)
+        )
+        return recommended_regions
+
+    @staticmethod
+    def _candidate_region_reasons(
+        *,
+        candidate_reasons: Sequence[str],
+        corrected_point: CorrectedPolarPoint,
+        request: AnalysisRequest,
+    ) -> list[str]:
+        """Return human-readable suspicious-region reasons for one LF transition candidate."""
+        reasons: list[str] = []
+        if "stall_onset_candidate" in candidate_reasons or "near_stall_region" in candidate_reasons:
+            reasons.append("LF sweep indicates a near-stall transition region")
+        if "nonlinear_onset_candidate" in candidate_reasons or "nonlinear_region" in candidate_reasons:
+            reasons.append("LF sweep indicates a nonlinear regime-transition region")
+        if "linear_region_boundary" in candidate_reasons:
+            reasons.append("LF sweep marks a linear-region boundary")
+
+        thresholds = request.verification_policy.max_prediction_std
+        elevated_uncertainty = (
+            corrected_point.uncertainty.cl_std > thresholds.cl
+            or corrected_point.uncertainty.cd_std > thresholds.cd
+            or corrected_point.uncertainty.cm_std > thresholds.cm
+        )
+        if elevated_uncertainty:
+            reasons.append("predictive uncertainty exceeds the configured threshold in this region")
+        return reasons
+
+    @staticmethod
+    def _candidate_region_severity(
+        *,
+        lf_priority_hint: float,
+        corrected_point: CorrectedPolarPoint,
+        request: AnalysisRequest,
+    ) -> float:
+        """Return a deterministic severity score for one suspicious regime region."""
+        thresholds = request.verification_policy.max_prediction_std
+        uncertainty_pressure = max(
+            corrected_point.uncertainty.cl_std / max(thresholds.cl, 1e-6),
+            corrected_point.uncertainty.cd_std / max(thresholds.cd, 1e-6),
+            corrected_point.uncertainty.cm_std / max(thresholds.cm, 1e-6),
+        )
+        return max(lf_priority_hint + max(uncertainty_pressure - 1.0, 0.0), 0.0)
+
+    @staticmethod
+    def _region_kind_from_reasons(reasons: Sequence[str]) -> str:
+        """Classify a suspicious or recommended AoA region from its rationale."""
+        normalized = " ".join(reasons).lower()
+        if "stall" in normalized:
+            return "stall_transition"
+        if "nonlinear" in normalized or "regime-transition" in normalized:
+            return "nonlinear_transition"
+        if "linear-region boundary" in normalized or "linear_region_boundary" in normalized:
+            return "linear_boundary"
+        return "adaptive_candidate"
+
     def _evaluate_holdouts(
         self,
         *,
@@ -730,12 +711,16 @@ class VerificationService:
         status: VerificationStatus,
         failed_checks: Sequence[str],
         recommended_count: int,
+        suspicious_count: int,
     ) -> str:
         """Build a concise human-readable verification summary."""
         if status == VerificationStatus.PASS:
             return "Verification passed and no additional HF anchors are required."
         if status == VerificationStatus.NEEDS_MORE_HF:
-            return f"Verification recommends {recommended_count} additional HF anchors."
+            return (
+                f"Verification recommends {recommended_count} additional HF anchors "
+                f"across {suspicious_count} suspicious regions."
+            )
         if failed_checks:
             return "Verification failed: " + ", ".join(failed_checks)
         return "Verification failed."

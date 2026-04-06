@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 import unittest
+import sys
 
 from cfd_agent.domain import (
     AirfoilGeometryParameters,
@@ -24,12 +25,14 @@ from cfd_agent.high_fidelity import (
     HighFidelityRunner,
     InitialHighFidelityAnchorSelector,
     LocalHighFidelityExecutionBackend,
+    LocalSubprocessHighFidelityExecutionBackend,
     build_high_fidelity_execution_backend,
 )
 from cfd_agent.low_fidelity import LowFidelitySweepService
 from cfd_agent.orchestration import build_default_orchestrator
 from cfd_agent.settings import AppSettings
 from cfd_agent.solvers import MockHighFidelitySolver, MockLowFidelitySolver, SolverAdapterResult
+from cfd_agent.solvers.contracts import SolverCommand
 from cfd_agent.storage import InMemoryAnalysisRepository, LocalFileArtifactStore, SQLiteAnalysisRepository
 
 
@@ -198,3 +201,49 @@ class StorageBackendsTests(unittest.TestCase):
             )
 
         self.assertIn("not implemented yet", str(context.exception))
+
+    def test_local_subprocess_backend_reports_actionable_failure_context(self) -> None:
+        """Subprocess failures should include executable, return code, and output summaries."""
+        request = make_request()
+        anchor_request = HFAnchorRequest(
+            analysis_id="analysis-subprocess-diagnostics",
+            condition=FlightCondition(aoa_deg=4.0, mach=0.12, reynolds=1_200_000.0),
+            selection_reason="diagnostics",
+        )
+        long_stderr = "stderr-segment " * 40
+        long_stdout = "stdout-segment " * 40
+
+        backend = LocalSubprocessHighFidelityExecutionBackend(
+            executable=sys.executable,
+            command_builder=lambda **kwargs: SolverCommand(
+                executable=kwargs["executable"],
+                arguments=[
+                    "-c",
+                    (
+                        "import sys; "
+                        f"sys.stderr.write({long_stderr!r}); "
+                        f"sys.stdout.write({long_stdout!r}); "
+                        "raise SystemExit(3)"
+                    ),
+                ],
+                working_directory=kwargs["working_directory"],
+                timeout_seconds=kwargs["timeout_seconds"],
+                environment=kwargs["environment"],
+            ),
+            result_parser=lambda *args, **kwargs: None,
+        )
+
+        with self.assertRaises(RuntimeError) as context:
+            backend.execute(
+                analysis_id="analysis-subprocess-diagnostics",
+                request=request,
+                anchor_requests=[anchor_request],
+            )
+
+        message = str(context.exception)
+        self.assertIn("subprocess backend failed", message)
+        self.assertIn("return_code=3", message)
+        self.assertIn(sys.executable, message)
+        self.assertIn("stderr=", message)
+        self.assertIn("stdout=", message)
+        self.assertIn("...", message)

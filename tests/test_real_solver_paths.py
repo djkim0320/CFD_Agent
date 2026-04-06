@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
+import tempfile
 import unittest
 
 from cfd_agent.domain import (
@@ -11,23 +13,31 @@ from cfd_agent.domain import (
     AnalysisRequest,
     AnchorPolicy,
     AoASweepRequest,
+    ExperimentState,
+    ExperimentStatus,
     Fidelity,
     FlightCondition,
     HFAnchorRequest,
+    SolverRunStatus,
     SolverSpec,
     VerificationPolicy,
 )
+from cfd_agent.high_fidelity import HighFidelityRunner, LocalHighFidelityExecutionBackend
 from cfd_agent.settings import AppSettings
 from cfd_agent.solvers import (
+    CapturedProcessOutput,
     RoutedHighFidelitySolver,
     RoutedLowFidelitySolver,
+    Su2HighFidelitySolver,
     XfoilLowFidelitySolver,
     build_high_fidelity_solver,
     build_low_fidelity_solver,
     collect_solver_adapter_statuses,
     parse_su2_history_record,
+    SolverCommand,
     parse_xfoil_polar_records,
 )
+from cfd_agent.storage import InMemoryAnalysisRepository
 
 
 def make_request() -> AnalysisRequest:
@@ -50,6 +60,41 @@ def make_request() -> AnalysisRequest:
 
 class RealSolverPathTests(unittest.TestCase):
     """Verify real-wrapper parsing and request-aware solver routing."""
+
+    class FakeSu2HighFidelitySolver(Su2HighFidelitySolver):
+        """SU2 test double that writes synthetic history files into the case directory."""
+
+        def __init__(self, *, fail_first_case: bool = False) -> None:
+            super().__init__(executable_path="fake-su2")
+            self._fail_first_case = fail_first_case
+            self.working_directories: list[Path] = []
+
+        def ensure_enabled(self) -> None:
+            """Bypass environment gating for focused unit tests."""
+            return
+
+        def execute_command(self, command: SolverCommand) -> CapturedProcessOutput:
+            working_directory = Path(str(command.working_directory)).resolve()
+            self.working_directories.append(working_directory)
+            (working_directory / "solver.log").write_text(
+                "synthetic su2 log\n",
+                encoding="utf-8",
+            )
+            if self._fail_first_case and len(self.working_directories) == 1:
+                raise RuntimeError("synthetic su2 failure")
+
+            history_path = working_directory / "history.csv"
+            history_path.write_text(
+                "ITER,CL,CD,CMz\n1,0.150,0.010,-0.020\n2,0.180,0.011,-0.021\n",
+                encoding="utf-8",
+            )
+            return CapturedProcessOutput(
+                command=command,
+                return_code=0,
+                stdout="synthetic su2 success",
+                stderr="",
+                duration_seconds=0.25,
+            )
 
     def test_parse_xfoil_polar_records_from_standard_table(self) -> None:
         """XFOIL polar tables should parse into normalized records."""
@@ -114,6 +159,185 @@ class RealSolverPathTests(unittest.TestCase):
 
         self.assertEqual(lf_result.solver_name, "mock-lf")
         self.assertEqual(hf_result.solver_name, "mock-hf")
+
+    def test_su2_uses_configured_work_root_and_persists_artifacts(self) -> None:
+        """Configured SU2 work roots should produce stable case directories and artifacts."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            template_path = temp_root / "base.cfg"
+            template_path.write_text("AOA = {{AOA_DEG}}\nCONV_FILENAME = {{HISTORY_FILENAME}}\n", encoding="utf-8")
+            work_root = temp_root / "hf_cases"
+            request = make_request().model_copy(
+                update={
+                    "hf_solver": SolverSpec(
+                        fidelity=Fidelity.HIGH,
+                        adapter_name="su2",
+                        settings={
+                            "config_template": str(template_path),
+                            "work_root": str(work_root),
+                        },
+                    )
+                }
+            )
+            anchor_requests = [
+                HFAnchorRequest(
+                    analysis_id="analysis-test",
+                    condition=request.operating_point.model_copy(update={"aoa_deg": aoa}),
+                    selection_reason="su2-test",
+                )
+                for aoa in (2.0, 4.0)
+            ]
+
+            solver = self.FakeSu2HighFidelitySolver()
+            result = solver.run_anchor_points("analysis-test", request, anchor_requests)
+
+            self.assertEqual(len(result.anchor_results), 2)
+            self.assertTrue(all(path.exists() for path in solver.working_directories))
+            self.assertTrue(
+                all(path.is_relative_to(work_root.resolve()) for path in solver.working_directories)
+            )
+            self.assertTrue(
+                all(Path(run.artifacts_uri).exists() for run in result.solver_runs if run.artifacts_uri)
+            )
+            self.assertTrue(
+                all(Path(run.artifacts_uri).resolve().is_relative_to(work_root.resolve()) for run in result.solver_runs if run.artifacts_uri)
+            )
+
+    def test_su2_artifacts_persist_without_explicit_work_root(self) -> None:
+        """SU2 should still leave behind debuggable artifacts when no work root is configured."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            template_path = temp_root / "base.cfg"
+            template_path.write_text("AOA = {{AOA_DEG}}\nCONV_FILENAME = {{HISTORY_FILENAME}}\n", encoding="utf-8")
+            request = make_request().model_copy(
+                update={
+                    "hf_solver": SolverSpec(
+                        fidelity=Fidelity.HIGH,
+                        adapter_name="su2",
+                        settings={"config_template": str(template_path)},
+                    )
+                }
+            )
+            anchor_requests = [
+                HFAnchorRequest(
+                    analysis_id="analysis-test",
+                    condition=request.operating_point.model_copy(update={"aoa_deg": 2.0}),
+                    selection_reason="su2-test",
+                )
+            ]
+
+            solver = self.FakeSu2HighFidelitySolver()
+            result = solver.run_anchor_points("analysis-test", request, anchor_requests)
+            artifact_paths = [Path(run.artifacts_uri).resolve() for run in result.solver_runs if run.artifacts_uri]
+
+            self.assertEqual(len(result.anchor_results), 1)
+            self.assertTrue(all(path.exists() for path in artifact_paths))
+
+            for artifact_path in artifact_paths:
+                shutil.rmtree(artifact_path.parent, ignore_errors=True)
+
+    def test_su2_failure_preserves_artifact_directory_when_work_root_is_configured(self) -> None:
+        """Failed SU2 cases should keep their case directories for debugging when possible."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            template_path = temp_root / "base.cfg"
+            template_path.write_text("AOA = {{AOA_DEG}}\nCONV_FILENAME = {{HISTORY_FILENAME}}\n", encoding="utf-8")
+            work_root = temp_root / "hf_cases"
+            request = make_request().model_copy(
+                update={
+                    "hf_solver": SolverSpec(
+                        fidelity=Fidelity.HIGH,
+                        adapter_name="su2",
+                        settings={
+                            "config_template": str(template_path),
+                            "work_root": str(work_root),
+                        },
+                    )
+                }
+            )
+            anchor_requests = [
+                HFAnchorRequest(
+                    analysis_id="analysis-test",
+                    condition=request.operating_point.model_copy(update={"aoa_deg": aoa}),
+                    selection_reason="su2-test",
+                )
+                for aoa in (2.0, 4.0)
+            ]
+
+            solver = self.FakeSu2HighFidelitySolver(fail_first_case=True)
+            result = solver.run_anchor_points("analysis-test", request, anchor_requests)
+
+            failed_runs = [run for run in result.solver_runs if run.status == SolverRunStatus.FAILED]
+            succeeded_runs = [run for run in result.solver_runs if run.status == SolverRunStatus.SUCCEEDED]
+
+            self.assertEqual(len(failed_runs), 1)
+            self.assertEqual(len(succeeded_runs), 1)
+            self.assertTrue(Path(failed_runs[0].artifacts_uri).exists())
+            self.assertIn("synthetic su2 failure", failed_runs[0].error_message or "")
+
+    def test_hf_runner_persists_su2_artifacts_and_selection_metadata(self) -> None:
+        """The HF workflow should keep stable SU2 artifacts and traceable anchor metadata."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            template_path = temp_root / "base.cfg"
+            template_path.write_text("AOA = {{AOA_DEG}}\nCONV_FILENAME = {{HISTORY_FILENAME}}\n", encoding="utf-8")
+            work_root = temp_root / "hf_cases"
+            request = make_request().model_copy(
+                update={
+                    "hf_solver": SolverSpec(
+                        fidelity=Fidelity.HIGH,
+                        adapter_name="su2",
+                        settings={
+                            "config_template": str(template_path),
+                        },
+                    )
+                }
+            )
+            anchor_requests = [
+                HFAnchorRequest(
+                    analysis_id="analysis-test",
+                    condition=request.operating_point.model_copy(update={"aoa_deg": 2.0}),
+                    iteration_index=1,
+                    selection_score=0.87,
+                    selection_rationale=["near a likely stall-onset region", "high uncertainty"],
+                    source_policy_name="dynamic_fidelity_indicator",
+                    selection_reason="adaptive_refinement:near a likely stall-onset region; high uncertainty",
+                )
+            ]
+            repository = InMemoryAnalysisRepository()
+            state = ExperimentState(
+                analysis_id="analysis-test",
+                request=request,
+                status=ExperimentStatus.RUNNING,
+                current_stage="ready_for_hf",
+            )
+            repository.create(state)
+
+            runner = HighFidelityRunner(
+                repository=repository,
+                backend=LocalHighFidelityExecutionBackend(
+                    self.FakeSu2HighFidelitySolver(),
+                    work_root=work_root,
+                ),
+            )
+
+            updated_state, report = runner.run_anchor_batch(
+                state=state,
+                anchor_requests=anchor_requests,
+            )
+
+            self.assertTrue(report.succeeded)
+            self.assertEqual(len(updated_state.high_fidelity_anchor_results), 1)
+            anchor_result = updated_state.high_fidelity_anchor_results[0]
+            self.assertEqual(anchor_result.anchor_request.iteration_index, 1)
+            self.assertAlmostEqual(anchor_result.anchor_request.selection_score, 0.87)
+            self.assertEqual(anchor_result.anchor_request.selection_rationale, anchor_requests[0].selection_rationale)
+            self.assertEqual(anchor_result.anchor_request.source_policy_name, "dynamic_fidelity_indicator")
+            self.assertIsNotNone(anchor_result.run_metadata.artifacts_uri)
+            self.assertTrue(Path(str(anchor_result.run_metadata.artifacts_uri)).exists())
+            self.assertTrue(
+                Path(str(anchor_result.run_metadata.artifacts_uri)).resolve().is_relative_to(work_root.resolve())
+            )
 
     @unittest.skipUnless(
         XfoilLowFidelitySolver().is_enabled() and XfoilLowFidelitySolver().executable_exists(),

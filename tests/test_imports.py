@@ -18,6 +18,7 @@ MODULES = [
     "cfd_agent.fusion",
     "cfd_agent.fusion.correction",
     "cfd_agent.fusion.models",
+    "cfd_agent.fusion.surrogate",
     "cfd_agent.high_fidelity",
     "cfd_agent.high_fidelity.backends",
     "cfd_agent.high_fidelity.models",
@@ -31,6 +32,7 @@ MODULES = [
     "cfd_agent.orchestration.graph",
     "cfd_agent.orchestration.llm",
     "cfd_agent.orchestration.models",
+    "cfd_agent.orchestration.optimization",
     "cfd_agent.orchestration.prompts",
     "cfd_agent.orchestration.service",
     "cfd_agent.orchestration.tools",
@@ -56,7 +58,9 @@ MODULES = [
     "cfd_agent.storage.tracking",
     "cfd_agent.verification",
     "cfd_agent.verification.benchmark",
+    "cfd_agent.verification.fidelity",
     "cfd_agent.verification.models",
+    "cfd_agent.verification.policy",
     "cfd_agent.verification.service",
 ]
 

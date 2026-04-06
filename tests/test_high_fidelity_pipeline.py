@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 import unittest
 
 from cfd_agent.domain import (
+    AdaptiveAnchorCandidate,
     AerodynamicCoefficients,
     AirfoilGeometryParameters,
     AnalysisRequest,
@@ -25,9 +27,12 @@ from cfd_agent.domain import (
     VerificationPolicy,
 )
 from cfd_agent.high_fidelity import (
+    BatchInfillSelectionConfig,
+    BatchInfillSelector,
     HighFidelityExecutionBackend,
     HighFidelityExecutionConfig,
     HighFidelityRunner,
+    InitialAnchorPolicy,
     InitialHighFidelityAnchorSelector,
     LocalHighFidelityExecutionBackend,
 )
@@ -145,9 +150,12 @@ def make_anchor_requests(request: AnalysisRequest) -> list[HFAnchorRequest]:
             analysis_id="analysis-test",
             condition=request.operating_point.model_copy(update={"aoa_deg": aoa_deg}),
             iteration_index=0,
+            selection_score=1.0 - 0.1 * index,
+            selection_rationale=["manual_test_anchor", f"aoa_{aoa_deg:g}"],
+            source_policy_name="test_policy",
             selection_reason="test",
         )
-        for aoa_deg in (0.0, 8.0)
+        for index, aoa_deg in enumerate((0.0, 8.0))
     ]
 
 
@@ -301,6 +309,148 @@ class PartialFailureAlwaysBackend(HighFidelityExecutionBackend):
         )
 
 
+class FailedAnchorResultThenSucceedBackend(HighFidelityExecutionBackend):
+    """Backend that first returns failed anchor results, then succeeds on retry."""
+
+    name = "failed-anchor-result-then-succeed"
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.requested_anchor_counts: list[int] = []
+
+    def execute(
+        self,
+        analysis_id: str,
+        request: AnalysisRequest,
+        anchor_requests: list[HFAnchorRequest],
+    ):
+        self.calls += 1
+        self.requested_anchor_counts.append(len(anchor_requests))
+        if self.calls == 1:
+            failed_anchor_results = [
+                HFAnchorResult(
+                    anchor_request=anchor_request,
+                    run_metadata=SolverRunMetadata(
+                        run_id=f"{analysis_id}-failed-anchor-{index}",
+                        analysis_id=analysis_id,
+                        solver_name=request.hf_solver.adapter_name,
+                        solver_version=request.hf_solver.version,
+                        fidelity=Fidelity.HIGH,
+                        status=SolverRunStatus.FAILED,
+                        condition=anchor_request.condition,
+                        iteration_index=anchor_request.iteration_index,
+                        error_message="backend returned failed anchor result",
+                        settings_snapshot=request.hf_solver.settings,
+                    ),
+                    message="backend returned failed anchor result",
+                )
+                for index, anchor_request in enumerate(anchor_requests)
+            ]
+            return SimpleNamespace(
+                solver_runs=[],
+                anchor_results=failed_anchor_results,
+            )
+
+        return LocalHighFidelityExecutionBackend(MockHighFidelitySolver()).execute(
+            analysis_id,
+            request,
+            anchor_requests,
+        )
+
+
+class MixedAnchorResultBackend(HighFidelityExecutionBackend):
+    """Backend that returns one succeeded anchor result and one failed anchor result."""
+
+    name = "mixed-anchor-result-backend"
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.requested_anchor_counts: list[int] = []
+
+    def execute(
+        self,
+        analysis_id: str,
+        request: AnalysisRequest,
+        anchor_requests: list[HFAnchorRequest],
+    ):
+        self.calls += 1
+        self.requested_anchor_counts.append(len(anchor_requests))
+        if self.calls == 1:
+            successful_result = LocalHighFidelityExecutionBackend(MockHighFidelitySolver()).execute(
+                analysis_id,
+                request,
+                [anchor_requests[0]],
+            ).anchor_results[0]
+            failed_result = HFAnchorResult(
+                anchor_request=anchor_requests[1],
+                run_metadata=SolverRunMetadata(
+                    run_id=f"{analysis_id}-mixed-failed-1",
+                    analysis_id=analysis_id,
+                    solver_name=request.hf_solver.adapter_name,
+                    solver_version=request.hf_solver.version,
+                    fidelity=Fidelity.HIGH,
+                    status=SolverRunStatus.FAILED,
+                    condition=anchor_requests[1].condition,
+                    iteration_index=anchor_requests[1].iteration_index,
+                    error_message="mixed anchor failure",
+                    settings_snapshot=request.hf_solver.settings,
+                ),
+                message="mixed anchor failure",
+            )
+            return SimpleNamespace(
+                solver_runs=[failed_result.run_metadata],
+                anchor_results=[successful_result, failed_result],
+            )
+
+        return LocalHighFidelityExecutionBackend(MockHighFidelitySolver()).execute(
+            analysis_id,
+            request,
+            anchor_requests,
+        )
+
+
+class IncompleteAnchorResultBackend(HighFidelityExecutionBackend):
+    """Backend that returns a success-like anchor result without a polar point."""
+
+    name = "incomplete-anchor-result-backend"
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.requested_anchor_counts: list[int] = []
+
+    def execute(
+        self,
+        analysis_id: str,
+        request: AnalysisRequest,
+        anchor_requests: list[HFAnchorRequest],
+    ):
+        self.calls += 1
+        self.requested_anchor_counts.append(len(anchor_requests))
+        incomplete_results = [
+            SimpleNamespace(
+                anchor_request=anchor_request,
+                run_metadata=SolverRunMetadata(
+                    run_id=f"{analysis_id}-incomplete-{index}",
+                    analysis_id=analysis_id,
+                    solver_name=request.hf_solver.adapter_name,
+                    solver_version=request.hf_solver.version,
+                    fidelity=Fidelity.HIGH,
+                    status=SolverRunStatus.SUCCEEDED,
+                    condition=anchor_request.condition,
+                    iteration_index=anchor_request.iteration_index,
+                    error_message=None,
+                    settings_snapshot=request.hf_solver.settings,
+                ),
+                polar_point=None,
+            )
+            for index, anchor_request in enumerate(anchor_requests)
+        ]
+        return SimpleNamespace(
+            solver_runs=[],
+            anchor_results=incomplete_results,
+        )
+
+
 class HighFidelityPipelineTests(unittest.TestCase):
     """Focused tests for initial HF anchor selection and execution."""
 
@@ -324,10 +474,161 @@ class HighFidelityPipelineTests(unittest.TestCase):
         self.assertIn(6.0, selected_aoa_deg)
         self.assertEqual(len(selected_aoa_deg), len(set(selected_aoa_deg)))
         self.assertLessEqual(len(selected_aoa_deg), request.anchor_policy.initial_anchor_count)
+        self.assertTrue(all(anchor.iteration_index == 0 for anchor in selection.selected_anchor_requests))
+        self.assertTrue(all(anchor.selection_score > 0.0 for anchor in selection.selected_anchor_requests))
+        self.assertTrue(all(anchor.selection_rationale for anchor in selection.selected_anchor_requests))
+        self.assertTrue(
+            all(
+                anchor.source_policy_name == request.anchor_policy.selection_strategy
+                for anchor in selection.selected_anchor_requests
+            )
+        )
         self.assertTrue(any("top_curvature" in reason for reason in selection_reasons))
         self.assertTrue(
-            any("stall_onset" in reason or "stall_neighborhood" in reason for reason in selection_reasons)
+            any(
+                "stall_onset" in reason
+                or "stall_neighborhood" in reason
+                or "near_stall_candidate" in reason
+                for reason in selection_reasons
+            )
         )
+        repeated_selection = InitialAnchorPolicy().select(
+            analysis_id="analysis-test",
+            request=request,
+            lf_sweep_result=lf_result,
+        )
+        self.assertEqual(
+            [anchor.condition.aoa_deg for anchor in repeated_selection.selected_anchor_requests],
+            selected_aoa_deg,
+        )
+        self.assertEqual(
+            [anchor.selection_reason for anchor in repeated_selection.selected_anchor_requests],
+            selection_reasons,
+        )
+
+    def test_batch_infill_selector_avoids_clustered_points(self) -> None:
+        """The infill selector should choose a diverse batch instead of clustered top scores."""
+        request = make_request()
+        selector = BatchInfillSelector(
+            BatchInfillSelectionConfig(
+                min_spacing_deg=2.0,
+                spacing_bonus_weight=0.5,
+                objective_diversity_weight=0.0,
+            )
+        )
+        ranked_candidates = [
+            AdaptiveAnchorCandidate(
+                aoa_deg=4.0,
+                total_score=1.0,
+                uncertainty_score=1.0,
+                reasons=["uncertainty"],
+            ),
+            AdaptiveAnchorCandidate(
+                aoa_deg=4.8,
+                total_score=0.98,
+                uncertainty_score=0.98,
+                reasons=["uncertainty"],
+            ),
+            AdaptiveAnchorCandidate(
+                aoa_deg=5.3,
+                total_score=0.96,
+                uncertainty_score=0.96,
+                reasons=["uncertainty"],
+            ),
+            AdaptiveAnchorCandidate(
+                aoa_deg=10.0,
+                total_score=0.82,
+                estimated_discrepancy_score=0.82,
+                reasons=["estimated_discrepancy"],
+            ),
+            AdaptiveAnchorCandidate(
+                aoa_deg=-3.0,
+                total_score=0.8,
+                regime_transition_score=0.8,
+                reasons=["regime_transition"],
+            ),
+        ]
+
+        result = selector.select(
+            analysis_id="analysis-test",
+            request=request,
+            ranked_candidates=ranked_candidates,
+            batch_size=3,
+            iteration_index=1,
+        )
+
+        selected_aoa_deg = [anchor.condition.aoa_deg for anchor in result.selected_anchor_requests]
+        self.assertEqual(len(selected_aoa_deg), 3)
+        self.assertEqual(len(selected_aoa_deg), len(set(selected_aoa_deg)))
+        self.assertIn(4.0, selected_aoa_deg)
+        self.assertIn(10.0, selected_aoa_deg)
+        self.assertIn(-3.0, selected_aoa_deg)
+        self.assertNotIn(4.8, selected_aoa_deg)
+        self.assertTrue(all(anchor.iteration_index == 1 for anchor in result.selected_anchor_requests))
+        self.assertTrue(all(anchor.selection_score > 0.0 for anchor in result.selected_anchor_requests))
+        self.assertTrue(all(anchor.selection_rationale for anchor in result.selected_anchor_requests))
+        self.assertTrue(
+            all(anchor.source_policy_name == "batch_infill_selector" for anchor in result.selected_anchor_requests)
+        )
+
+    def test_batch_infill_selector_preserves_objective_diversity_when_scores_are_close(self) -> None:
+        """The infill selector should keep support for multi-objective adaptive batches."""
+        request = make_request()
+        selector = BatchInfillSelector(
+            BatchInfillSelectionConfig(
+                min_spacing_deg=1.5,
+                spacing_bonus_weight=0.1,
+                objective_diversity_weight=0.6,
+            )
+        )
+        ranked_candidates = [
+            AdaptiveAnchorCandidate(
+                aoa_deg=3.0,
+                total_score=0.95,
+                uncertainty_score=0.95,
+                reasons=["uncertainty"],
+            ),
+            AdaptiveAnchorCandidate(
+                aoa_deg=7.0,
+                total_score=0.93,
+                uncertainty_score=0.93,
+                reasons=["uncertainty"],
+            ),
+            AdaptiveAnchorCandidate(
+                aoa_deg=11.0,
+                total_score=0.92,
+                estimated_discrepancy_score=0.92,
+                reasons=["estimated_discrepancy"],
+            ),
+            AdaptiveAnchorCandidate(
+                aoa_deg=14.0,
+                total_score=0.9,
+                constraint_score=0.9,
+                reasons=["active_constraint"],
+            ),
+        ]
+
+        result = selector.select(
+            analysis_id="analysis-test",
+            request=request,
+            ranked_candidates=ranked_candidates,
+            batch_size=3,
+            iteration_index=2,
+        )
+
+        selected_reasons = [anchor.selection_reason for anchor in result.selected_anchor_requests]
+        selected_aoa_deg = [anchor.condition.aoa_deg for anchor in result.selected_anchor_requests]
+        self.assertEqual(len(selected_aoa_deg), 3)
+        self.assertIn(3.0, selected_aoa_deg)
+        self.assertIn(11.0, selected_aoa_deg)
+        self.assertIn(14.0, selected_aoa_deg)
+        self.assertTrue(any("uncertainty" in reason for reason in selected_reasons))
+        self.assertTrue(any("estimated_discrepancy" in reason for reason in selected_reasons))
+        self.assertTrue(any("active_constraint" in reason for reason in selected_reasons))
+        for anchor in result.selected_anchor_requests:
+            self.assertGreater(anchor.selection_score, 0.0)
+            self.assertTrue(anchor.selection_rationale)
+            self.assertEqual(anchor.source_policy_name, "batch_infill_selector")
 
     def test_high_fidelity_runner_executes_selected_anchors_and_persists_state(self) -> None:
         """The HF runner should execute the selected anchors and persist results."""
@@ -356,6 +657,13 @@ class HighFidelityPipelineTests(unittest.TestCase):
         self.assertTrue(
             all(
                 anchor_result.run_metadata.status == SolverRunStatus.SUCCEEDED
+                for anchor_result in updated_state.high_fidelity_anchor_results
+            )
+        )
+        self.assertTrue(
+            all(
+                anchor_result.anchor_request.selection_rationale
+                and anchor_result.anchor_request.source_policy_name == request.anchor_policy.selection_strategy
                 for anchor_result in updated_state.high_fidelity_anchor_results
             )
         )
@@ -506,6 +814,91 @@ class HighFidelityPipelineTests(unittest.TestCase):
         self.assertEqual(len(updated_state.solver_runs), 3)
         self.assertTrue(any(message == "anchor convergence failure" for message in report.error_messages))
 
+    def test_high_fidelity_runner_retries_failed_anchor_result_objects(self) -> None:
+        """Failed anchor results returned by a backend should remain pending for retry."""
+        request = make_request()
+        repository = InMemoryAnalysisRepository()
+        state = make_state(request)
+        repository.create(state)
+        anchor_requests = make_anchor_requests(request)
+        backend = FailedAnchorResultThenSucceedBackend()
+        runner = HighFidelityRunner(
+            repository=repository,
+            backend=backend,
+            config=HighFidelityExecutionConfig(max_retries=1),
+        )
+
+        updated_state, report = runner.run_anchor_batch(
+            state=state,
+            anchor_requests=anchor_requests,
+        )
+
+        self.assertTrue(report.succeeded)
+        self.assertEqual(backend.requested_anchor_counts, [2, 2])
+        self.assertEqual(report.completed_anchor_count, 2)
+        self.assertEqual(report.failed_anchor_count, 0)
+        self.assertIn("backend returned failed anchor result", report.error_messages)
+        self.assertTrue(
+            all(result.run_metadata.status == SolverRunStatus.SUCCEEDED for result in updated_state.high_fidelity_anchor_results)
+        )
+
+    def test_high_fidelity_runner_retries_only_failed_items_from_mixed_anchor_results(self) -> None:
+        """Mixed succeeded and failed anchor results should retry only the unfinished anchors."""
+        request = make_request()
+        repository = InMemoryAnalysisRepository()
+        state = make_state(request)
+        repository.create(state)
+        anchor_requests = make_anchor_requests(request)
+        backend = MixedAnchorResultBackend()
+        runner = HighFidelityRunner(
+            repository=repository,
+            backend=backend,
+            config=HighFidelityExecutionConfig(max_retries=1),
+        )
+
+        updated_state, report = runner.run_anchor_batch(
+            state=state,
+            anchor_requests=anchor_requests,
+        )
+
+        self.assertTrue(report.succeeded)
+        self.assertEqual(backend.requested_anchor_counts, [2, 1])
+        self.assertEqual(report.completed_anchor_count, 2)
+        self.assertEqual(report.failed_anchor_count, 0)
+        self.assertIn("mixed anchor failure", report.error_messages)
+        self.assertEqual(len(updated_state.high_fidelity_anchor_results), 2)
+        self.assertTrue(
+            all(result.run_metadata.status == SolverRunStatus.SUCCEEDED for result in updated_state.high_fidelity_anchor_results)
+        )
+
+    def test_high_fidelity_runner_does_not_treat_incomplete_anchor_results_as_completed(self) -> None:
+        """Success-like anchor results without polar points should remain pending and eventually fail."""
+        request = make_request()
+        repository = InMemoryAnalysisRepository()
+        state = make_state(request)
+        repository.create(state)
+        anchor_requests = make_anchor_requests(request)
+        backend = IncompleteAnchorResultBackend()
+        runner = HighFidelityRunner(
+            repository=repository,
+            backend=backend,
+            config=HighFidelityExecutionConfig(max_retries=1),
+        )
+
+        failed_state, report = runner.run_anchor_batch(
+            state=state,
+            anchor_requests=anchor_requests,
+        )
+
+        self.assertFalse(report.succeeded)
+        self.assertEqual(backend.requested_anchor_counts, [2, 2])
+        self.assertEqual(report.completed_anchor_count, 0)
+        self.assertEqual(report.failed_anchor_count, 2)
+        self.assertIn("missing a polar point", " ".join(report.error_messages))
+        self.assertTrue(
+            all(result.run_metadata.status == SolverRunStatus.FAILED for result in failed_state.high_fidelity_anchor_results)
+        )
+
     def test_high_fidelity_runner_reports_partial_failure_after_retry_exhaustion(self) -> None:
         """A partially successful batch should preserve successes and count only remaining failures."""
         request = make_request()
@@ -545,5 +938,9 @@ class HighFidelityPipelineTests(unittest.TestCase):
         ]
         self.assertEqual(len(succeeded_results), 1)
         self.assertEqual(len(failed_results), 1)
+        self.assertTrue(all(result.anchor_request.selection_rationale for result in failed_state.high_fidelity_anchor_results))
+        self.assertTrue(
+            all(result.anchor_request.source_policy_name == "test_policy" for result in failed_state.high_fidelity_anchor_results)
+        )
         self.assertEqual(len(failed_state.solver_runs), 3)
         self.assertTrue(any("anchor still diverged" in message for message in report.error_messages))

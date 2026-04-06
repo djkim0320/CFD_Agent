@@ -6,6 +6,7 @@ from statistics import median
 
 from cfd_agent.domain import AnalysisRequest, PolarPoint
 from cfd_agent.low_fidelity.models import (
+    LowFidelityCandidatePoint,
     LowFidelityFeaturePoint,
     LowFidelityRegimeLabel,
     LowFidelityRegimeSummary,
@@ -36,7 +37,7 @@ class LowFidelitySweepService:
             solver_result.polar_curve.points,
             key=lambda point: point.condition.aoa_deg,
         )
-        feature_points, regime_summary = self._build_feature_points(
+        feature_points, candidate_pool, regime_summary = self._build_feature_points(
             request=request,
             raw_points=raw_points,
         )
@@ -47,6 +48,7 @@ class LowFidelitySweepService:
             raw_solver_result=solver_result,
             raw_polar_curve=solver_result.polar_curve,
             feature_points=feature_points,
+            candidate_pool=candidate_pool,
             regime_summary=regime_summary,
             detection_config=self._detection_config,
         )
@@ -65,7 +67,7 @@ class LowFidelitySweepService:
         *,
         request: AnalysisRequest,
         raw_points: list[PolarPoint],
-    ) -> tuple[list[LowFidelityFeaturePoint], LowFidelityRegimeSummary]:
+    ) -> tuple[list[LowFidelityFeaturePoint], list[LowFidelityCandidatePoint], LowFidelityRegimeSummary]:
         """Compute derivative features and regime annotations for the raw sweep."""
         aoa_deg = [point.condition.aoa_deg for point in raw_points]
         cl_values = [point.coefficients.cl for point in raw_points]
@@ -165,10 +167,19 @@ class LowFidelitySweepService:
 
         nonlinear_candidates_aoa_deg = [aoa_deg[index] for index in filtered_nonlinear_candidates]
         stall_candidates_aoa_deg = [aoa_deg[index] for index in filtered_stall_candidates]
+        candidate_pool, nonlinear_region_aoa_deg, near_stall_region_aoa_deg = self._build_candidate_pool(
+            aoa_deg=aoa_deg,
+            feature_points=feature_points,
+            filtered_nonlinear_candidates=filtered_nonlinear_candidates,
+            filtered_stall_candidates=filtered_stall_candidates,
+            linear_start_index=linear_start_index,
+            linear_end_index=linear_end_index,
+        )
+        candidate_pool_aoa_deg = [candidate.aoa_deg for candidate in candidate_pool]
         anchor_seed_candidates_aoa_deg = sorted(
             {
                 round(value, 8)
-                for value in [*nonlinear_candidates_aoa_deg, *stall_candidates_aoa_deg]
+                for value in [*nonlinear_candidates_aoa_deg, *stall_candidates_aoa_deg, *candidate_pool_aoa_deg]
             }
         )
 
@@ -177,8 +188,11 @@ class LowFidelitySweepService:
             linear_region_start_aoa_deg=aoa_deg[linear_start_index],
             linear_region_end_aoa_deg=aoa_deg[linear_end_index],
             nonlinear_onset_candidates_aoa_deg=nonlinear_candidates_aoa_deg,
+            nonlinear_region_aoa_deg=nonlinear_region_aoa_deg,
             stall_onset_candidates_aoa_deg=stall_candidates_aoa_deg,
+            near_stall_region_aoa_deg=near_stall_region_aoa_deg,
             anchor_seed_candidates_aoa_deg=anchor_seed_candidates_aoa_deg,
+            candidate_pool_aoa_deg=candidate_pool_aoa_deg,
             positive_nonlinear_onset_aoa_deg=self._nearest_positive_candidate(
                 candidates_aoa_deg=nonlinear_candidates_aoa_deg,
                 threshold_aoa_deg=aoa_deg[linear_end_index],
@@ -197,7 +211,87 @@ class LowFidelitySweepService:
             ),
         )
 
-        return feature_points, regime_summary
+        return feature_points, candidate_pool, regime_summary
+
+    def _build_candidate_pool(
+        self,
+        *,
+        aoa_deg: list[float],
+        feature_points: list[LowFidelityFeaturePoint],
+        filtered_nonlinear_candidates: list[int],
+        filtered_stall_candidates: list[int],
+        linear_start_index: int,
+        linear_end_index: int,
+    ) -> tuple[list[LowFidelityCandidatePoint], list[float], list[float]]:
+        """Build a reusable LF candidate pool for downstream fidelity scoring."""
+        candidate_reasons_by_index: dict[int, list[str]] = {}
+        nonlinear_region_indices: set[int] = set()
+        near_stall_region_indices: set[int] = set()
+
+        def add_reason(index: int, reason: str) -> None:
+            if not 0 <= index < len(feature_points):
+                return
+            reasons = candidate_reasons_by_index.setdefault(index, [])
+            if reason not in reasons:
+                reasons.append(reason)
+
+        if self._detection_config.include_linear_region_boundary_candidates:
+            add_reason(linear_start_index, "linear_region_boundary")
+            add_reason(linear_end_index, "linear_region_boundary")
+
+        for index in filtered_nonlinear_candidates:
+            add_reason(index, "nonlinear_onset_candidate")
+            nonlinear_region_indices.add(index)
+            for neighbor_index in self._neighbor_indices(index=index, item_count=len(feature_points)):
+                if linear_start_index <= neighbor_index <= linear_end_index:
+                    continue
+                nonlinear_region_indices.add(neighbor_index)
+                add_reason(neighbor_index, "nonlinear_region")
+
+        for index in filtered_stall_candidates:
+            add_reason(index, "stall_onset_candidate")
+            near_stall_region_indices.add(index)
+            for neighbor_index in self._neighbor_indices(index=index, item_count=len(feature_points)):
+                near_stall_region_indices.add(neighbor_index)
+                add_reason(neighbor_index, "near_stall_region")
+
+        candidate_pool = [
+            LowFidelityCandidatePoint(
+                feature_point=feature_points[index],
+                lf_priority_hint=self._candidate_priority_hint(candidate_reasons_by_index[index]),
+                reasons=candidate_reasons_by_index[index],
+            )
+            for index in sorted(candidate_reasons_by_index)
+        ]
+        nonlinear_region_aoa_deg = [aoa_deg[index] for index in sorted(nonlinear_region_indices)]
+        near_stall_region_aoa_deg = [aoa_deg[index] for index in sorted(near_stall_region_indices)]
+        return candidate_pool, nonlinear_region_aoa_deg, near_stall_region_aoa_deg
+
+    def _neighbor_indices(self, *, index: int, item_count: int) -> list[int]:
+        """Return nearby indices used to expand transition regions into candidate pools."""
+        neighbors: list[int] = []
+        for offset in range(
+            -self._detection_config.transition_region_neighbor_count_each_side,
+            self._detection_config.transition_region_neighbor_count_each_side + 1,
+        ):
+            if offset == 0:
+                continue
+            neighbor_index = index + offset
+            if 0 <= neighbor_index < item_count:
+                neighbors.append(neighbor_index)
+        return neighbors
+
+    @staticmethod
+    def _candidate_priority_hint(reasons: list[str]) -> float:
+        """Return an LF-only priority hint for downstream DFI-style ranking."""
+        priority_by_reason = {
+            "stall_onset_candidate": 1.0,
+            "near_stall_region": 0.85,
+            "nonlinear_onset_candidate": 0.75,
+            "nonlinear_region": 0.6,
+            "linear_region_boundary": 0.35,
+        }
+        return max((priority_by_reason.get(reason, 0.1) for reason in reasons), default=0.0)
 
     def _select_reference_indices(
         self,

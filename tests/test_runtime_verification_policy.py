@@ -159,6 +159,7 @@ class RuntimeVerificationPolicyTests(unittest.TestCase):
         self.assertIsNone(proposal)
         self.assertIsNotNone(report.rmse)
         self.assertIsNotNone(report.holdout_rmse)
+        self.assertEqual(report.recommended_candidate_regions, [])
         self.assertAlmostEqual(report.rmse.cl, expected_training_rmse[0], places=12)
         self.assertAlmostEqual(report.rmse.cd, expected_training_rmse[1], places=12)
         self.assertAlmostEqual(report.rmse.cm, expected_training_rmse[2], places=12)
@@ -205,7 +206,62 @@ class RuntimeVerificationPolicyTests(unittest.TestCase):
         self.assertGreater(len(proposal.selected_anchor_requests), 0)
         self.assertEqual(report.recommended_next_anchor_aoa_deg, [anchor.condition.aoa_deg for anchor in proposal.selected_anchor_requests])
         self.assertTrue(all(anchor.iteration_index == 2 for anchor in proposal.selected_anchor_requests))
+        self.assertTrue(all(anchor.selection_score > 0.0 for anchor in proposal.selected_anchor_requests))
+        self.assertTrue(all(anchor.selection_rationale for anchor in proposal.selected_anchor_requests))
+        self.assertTrue(
+            all(anchor.source_policy_name == "dynamic_fidelity_indicator" for anchor in proposal.selected_anchor_requests)
+        )
         self.assertGreater(len(report.candidate_scores), 0)
+        self.assertGreater(len(report.suspicious_regions), 0)
+        self.assertGreater(len(report.recommended_candidate_regions), 0)
+        self.assertTrue(any(region.region_kind in {"nonlinear_transition", "stall_transition"} for region in report.suspicious_regions))
+        self.assertTrue(all(region.reasons for region in report.recommended_candidate_regions))
+        self.assertTrue(all(region.recommended_for_hf for region in report.recommended_candidate_regions))
+        self.assertEqual(
+            [region.aoa_deg for region in report.recommended_candidate_regions],
+            [anchor.condition.aoa_deg for anchor in proposal.selected_anchor_requests],
+        )
+        self.assertTrue(all(candidate.reasons for candidate in report.candidate_scores[:3]))
+        self.assertTrue(all(isinstance(candidate.total_score, float) for candidate in report.candidate_scores[:3]))
+
+    def test_runtime_verifier_reports_uncertainty_driven_suspicious_regions(self) -> None:
+        """Strict uncertainty thresholds should surface suspicious transition regions with reasons."""
+        analysis_id = "analysis-runtime-uncertainty-regions"
+        request = make_request(
+            verification_policy=VerificationThresholds(
+                max_iterations=5,
+                min_interval_coverage=1.0,
+                max_prediction_std=CoefficientThresholds(cl=1e-6, cd=1e-6, cm=1e-6),
+            )
+        )
+        low_fidelity_result, training_result, _, corrected_polar = self._build_reference_case(
+            analysis_id=analysis_id,
+            request=request,
+            training_aoa_values=[-6.0, 0.0, 6.0, 12.0, 18.0],
+        )
+
+        report, proposal = RuntimeVerificationService().evaluate(
+            analysis_id=analysis_id,
+            request=request,
+            low_fidelity_result=low_fidelity_result,
+            corrected_polar=corrected_polar,
+            high_fidelity_anchor_results=training_result.anchor_results,
+            current_iteration=2,
+        )
+
+        self.assertEqual(report.status, VerificationStatus.NEEDS_MORE_HF)
+        self.assertFalse(report.uncertainty_ok)
+        self.assertIsNotNone(proposal)
+        self.assertGreater(len(report.suspicious_regions), 0)
+        self.assertTrue(
+            any(
+                "uncertainty" in " ".join(region.reasons).lower()
+                for region in report.suspicious_regions
+            )
+        )
+        self.assertTrue(
+            any(region.region_kind in {"nonlinear_transition", "stall_transition"} for region in report.suspicious_regions)
+        )
 
     def test_runtime_verifier_falls_back_to_rmse_limit_for_holdouts(self) -> None:
         """Holdout gating should explicitly fall back to rmse_limit when no holdout limit is set."""
@@ -241,6 +297,10 @@ class RuntimeVerificationPolicyTests(unittest.TestCase):
         self.assertNotIn("training_rmse_threshold_exceeded", report.failed_checks)
         self.assertIsNotNone(proposal)
         self.assertGreater(len(proposal.selected_anchor_requests), 0)
+        self.assertTrue(all(anchor.selection_rationale for anchor in proposal.selected_anchor_requests))
+        self.assertTrue(
+            all(anchor.source_policy_name == "dynamic_fidelity_indicator" for anchor in proposal.selected_anchor_requests)
+        )
 
     def test_runtime_verifier_uses_training_rmse_in_decision_logic(self) -> None:
         """Training-anchor RMSE should participate in runtime refinement decisions."""
@@ -273,3 +333,38 @@ class RuntimeVerificationPolicyTests(unittest.TestCase):
         self.assertIsNone(report.holdout_error_ok)
         self.assertIsNotNone(proposal)
         self.assertGreater(len(proposal.selected_anchor_requests), 0)
+        self.assertTrue(all(anchor.selection_score > 0.0 for anchor in proposal.selected_anchor_requests))
+
+    def test_runtime_verifier_fails_when_physical_sanity_is_violated(self) -> None:
+        """Runtime verification should fail when corrected polar sanity checks are violated."""
+        analysis_id = "analysis-runtime-physical-fail"
+        request = make_request()
+        low_fidelity_result, training_result, _, corrected_polar = self._build_reference_case(
+            analysis_id=analysis_id,
+            request=request,
+            training_aoa_values=[-6.0, -2.0, 0.0, 4.0, 8.0, 11.0, 13.0, 15.0, 18.0],
+        )
+        mutated_points = list(corrected_polar.points)
+        mutated_points[-1] = mutated_points[-1].model_copy(
+            update={
+                "corrected_coefficients": mutated_points[-1].corrected_coefficients.model_copy(
+                    update={"cl": 3.2}
+                )
+            }
+        )
+        invalid_corrected_polar = corrected_polar.model_copy(update={"points": mutated_points})
+
+        report, proposal = RuntimeVerificationService().evaluate(
+            analysis_id=analysis_id,
+            request=request,
+            low_fidelity_result=low_fidelity_result,
+            corrected_polar=invalid_corrected_polar,
+            high_fidelity_anchor_results=training_result.anchor_results,
+            current_iteration=0,
+        )
+
+        self.assertEqual(report.status, VerificationStatus.FAIL)
+        self.assertFalse(report.physical_sanity_ok)
+        self.assertIn("corrected_cl_out_of_bounds", report.failed_checks)
+        self.assertIsNone(proposal)
+        self.assertEqual(report.recommended_candidate_regions, [])

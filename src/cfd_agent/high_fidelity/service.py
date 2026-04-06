@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Any, Sequence
 
 from cfd_agent.domain import (
+    AdaptiveAnchorCandidate,
     AnalysisRequest,
     ExperimentState,
     ExperimentStatus,
@@ -15,6 +17,8 @@ from cfd_agent.domain import (
 )
 from cfd_agent.high_fidelity.backends import HighFidelityExecutionBackend
 from cfd_agent.high_fidelity.models import (
+    BatchInfillSelectionConfig,
+    BatchInfillSelectionResult,
     HighFidelityExecutionConfig,
     HighFidelityExecutionReport,
     InitialAnchorSelectionResult,
@@ -23,8 +27,8 @@ from cfd_agent.low_fidelity import LowFidelitySweepResult
 from cfd_agent.storage import AnalysisRepository
 
 
-class InitialHighFidelityAnchorSelector:
-    """Select the initial high-fidelity anchor set from the LF sweep output."""
+class InitialAnchorPolicy:
+    """Select the deterministic initial high-fidelity anchor set from the LF sweep output."""
 
     def select(
         self,
@@ -68,11 +72,7 @@ class InitialHighFidelityAnchorSelector:
         if policy.include_design_alpha and design_aoa_deg is not None:
             add_anchor(design_aoa_deg, "design_alpha")
 
-        curvature_candidates = sorted(
-            lf_sweep_result.feature_points,
-            key=lambda point: abs(point.d2cl_daoa2),
-            reverse=True,
-        )
+        curvature_candidates = self._rank_curvature_candidates(lf_sweep_result)
         added_curvature = 0
         for feature_point in curvature_candidates:
             if added_curvature >= policy.top_curvature_point_count:
@@ -83,20 +83,12 @@ class InitialHighFidelityAnchorSelector:
                 added_curvature += 1
 
         if policy.include_stall_neighborhood:
-            stall_candidates = lf_sweep_result.regime_summary.stall_onset_candidates_aoa_deg
-            aoa_index_map = {round(value, 8): index for index, value in enumerate(aoa_grid)}
-            for stall_aoa_deg in stall_candidates:
-                center_index = aoa_index_map.get(round(stall_aoa_deg, 8))
-                if center_index is None:
-                    continue
-                for offset in range(
-                    -policy.stall_neighborhood_point_count_each_side,
-                    policy.stall_neighborhood_point_count_each_side + 1,
-                ):
-                    candidate_index = center_index + offset
-                    if 0 <= candidate_index < len(aoa_grid):
-                        reason = "stall_onset" if offset == 0 else "stall_neighborhood"
-                        add_anchor(aoa_grid[candidate_index], reason)
+            self._add_stall_region_anchors(
+                add_anchor=add_anchor,
+                aoa_grid=aoa_grid,
+                lf_sweep_result=lf_sweep_result,
+                point_count_each_side=policy.stall_neighborhood_point_count_each_side,
+            )
 
         ordered_anchor_aoa_deg = selection_order[:budget]
         if len(ordered_anchor_aoa_deg) < len(selection_order):
@@ -107,6 +99,9 @@ class InitialHighFidelityAnchorSelector:
                 analysis_id=analysis_id,
                 condition=request.operating_point.model_copy(update={"aoa_deg": aoa_value}),
                 iteration_index=0,
+                selection_score=self._score_initial_anchor_reasons(selected_reasons[aoa_value]),
+                selection_rationale=list(selected_reasons[aoa_value]),
+                source_policy_name=policy.selection_strategy,
                 selection_reason=";".join(selected_reasons[aoa_value]),
             )
             for aoa_value in ordered_anchor_aoa_deg
@@ -116,6 +111,9 @@ class InitialHighFidelityAnchorSelector:
             selection_notes.append(
                 f"Selected {len(anchor_requests)} initial HF anchors using {policy.selection_strategy}."
             )
+            selection_notes.append(
+                "Initial anchors include sweep bounds, reference AoA anchors, high-curvature points, and near-stall candidates."
+            )
 
         return InitialAnchorSelectionResult(
             analysis_id=analysis_id,
@@ -124,6 +122,56 @@ class InitialHighFidelityAnchorSelector:
             truncated_candidate_aoa_deg=sorted({round(value, 8) for value in truncated_candidates_aoa_deg}),
             selection_notes=selection_notes,
         )
+
+    @staticmethod
+    def _rank_curvature_candidates(lf_sweep_result: LowFidelitySweepResult):
+        """Rank curvature candidates using normalized CL/CD/CM curvature magnitude."""
+        feature_points = list(lf_sweep_result.feature_points)
+        max_cl = max((abs(point.d2cl_daoa2) for point in feature_points), default=1e-9) or 1e-9
+        max_cd = max((abs(point.d2cd_daoa2) for point in feature_points), default=1e-9) or 1e-9
+        max_cm = max((abs(point.d2cm_daoa2) for point in feature_points), default=1e-9) or 1e-9
+        return sorted(
+            feature_points,
+            key=lambda point: (
+                -(
+                    abs(point.d2cl_daoa2) / max_cl
+                    + abs(point.d2cd_daoa2) / max_cd
+                    + abs(point.d2cm_daoa2) / max_cm
+                ),
+                abs(point.aoa_deg),
+                point.aoa_deg,
+            ),
+        )
+
+    @staticmethod
+    def _add_stall_region_anchors(
+        *,
+        add_anchor,
+        aoa_grid: list[float],
+        lf_sweep_result: LowFidelitySweepResult,
+        point_count_each_side: int,
+    ) -> None:
+        """Add explicit stall-onset and near-stall anchors from LF regime annotations."""
+        near_stall_candidates = lf_sweep_result.regime_summary.near_stall_region_aoa_deg
+        if near_stall_candidates:
+            for aoa_value in near_stall_candidates:
+                if aoa_value in lf_sweep_result.regime_summary.stall_onset_candidates_aoa_deg:
+                    add_anchor(aoa_value, "stall_onset")
+                else:
+                    add_anchor(aoa_value, "near_stall_candidate")
+            return
+
+        stall_candidates = lf_sweep_result.regime_summary.stall_onset_candidates_aoa_deg
+        aoa_index_map = {round(value, 8): index for index, value in enumerate(aoa_grid)}
+        for stall_aoa_deg in stall_candidates:
+            center_index = aoa_index_map.get(round(stall_aoa_deg, 8))
+            if center_index is None:
+                continue
+            for offset in range(-point_count_each_side, point_count_each_side + 1):
+                candidate_index = center_index + offset
+                if 0 <= candidate_index < len(aoa_grid):
+                    reason = "stall_onset" if offset == 0 else "stall_neighborhood"
+                    add_anchor(aoa_grid[candidate_index], reason)
 
     @staticmethod
     def _nearest_allowed_aoa(
@@ -146,6 +194,265 @@ class InitialHighFidelityAnchorSelector:
                 continue
             return round(candidate_aoa_deg, 8)
         return None
+
+    @staticmethod
+    def _score_initial_anchor_reasons(reasons: Sequence[str]) -> float:
+        """Return a deterministic score explaining why an initial anchor was seeded."""
+        weights = {
+            "alpha_min": 1.0,
+            "alpha_max": 1.0,
+            "alpha_near_zero": 0.95,
+            "design_alpha": 0.95,
+            "top_curvature": 0.9,
+            "stall_onset": 0.95,
+            "near_stall_candidate": 0.85,
+            "stall_neighborhood": 0.8,
+        }
+        return round(sum(weights.get(reason, 0.5) for reason in reasons), 6)
+
+
+class InitialHighFidelityAnchorSelector(InitialAnchorPolicy):
+    """Backward-compatible alias for the deterministic initial anchor policy."""
+
+
+class BatchInfillSelector:
+    """Select a diverse adaptive HF batch from ranked candidate points."""
+
+    def __init__(
+        self,
+        config: BatchInfillSelectionConfig | None = None,
+    ) -> None:
+        self._config = config or BatchInfillSelectionConfig()
+
+    def select(
+        self,
+        *,
+        analysis_id: str,
+        request: AnalysisRequest,
+        ranked_candidates: Sequence[Any],
+        batch_size: int,
+        iteration_index: int,
+        occupied_aoa_deg: Sequence[float] | None = None,
+    ) -> BatchInfillSelectionResult:
+        """Return a diverse batch of new HF anchor requests from ranked candidates."""
+        occupied = [round(value, 8) for value in (occupied_aoa_deg or [])]
+        normalized_candidates = self._normalize_candidates(ranked_candidates)
+        remaining = list(normalized_candidates)
+        selected: list[dict[str, Any]] = []
+        seen_objective_labels: set[str] = set()
+        notes: list[str] = []
+        skipped_aoa_deg: list[float] = []
+
+        while len(selected) < batch_size and remaining:
+            strict_eligible = [
+                candidate
+                for candidate in remaining
+                if self._is_spacing_eligible(
+                    aoa_deg=candidate["aoa_deg"],
+                    occupied_aoa_deg=occupied,
+                    selected_aoa_deg=[item["aoa_deg"] for item in selected],
+                    min_spacing_deg=self._config.min_spacing_deg,
+                )
+            ]
+            eligible = strict_eligible
+            if not eligible and self._config.allow_spacing_relaxation:
+                eligible = [
+                    candidate
+                    for candidate in remaining
+                    if round(candidate["aoa_deg"], 8) not in occupied
+                    and all(round(candidate["aoa_deg"], 8) != round(item["aoa_deg"], 8) for item in selected)
+                ]
+                if eligible and "Relaxed spacing constraints to fill the requested infill batch." not in notes:
+                    notes.append("Relaxed spacing constraints to fill the requested infill batch.")
+            if not eligible:
+                break
+
+            best_candidate = max(
+                eligible,
+                key=lambda candidate: self._selection_utility(
+                    candidate=candidate,
+                    occupied_aoa_deg=occupied,
+                    selected_aoa_deg=[item["aoa_deg"] for item in selected],
+                    seen_objective_labels=seen_objective_labels,
+                ),
+            )
+            selected.append(best_candidate)
+            seen_objective_labels.update(best_candidate["objective_labels"])
+            remaining = [
+                candidate
+                for candidate in remaining
+                if round(candidate["aoa_deg"], 8) != round(best_candidate["aoa_deg"], 8)
+            ]
+
+        skipped_aoa_deg.extend(candidate["aoa_deg"] for candidate in remaining)
+        selected_anchor_requests = [
+            HFAnchorRequest(
+                analysis_id=analysis_id,
+                condition=request.operating_point.model_copy(update={"aoa_deg": candidate["aoa_deg"]}),
+                iteration_index=iteration_index,
+                selection_score=candidate["total_score"],
+                selection_rationale=list(candidate["rationale"] or ["adaptive_priority"]),
+                source_policy_name=candidate["source_policy_name"],
+                selection_reason=candidate["selection_reason"],
+            )
+            for candidate in selected
+        ]
+        if selected_anchor_requests:
+            notes.append(
+                f"Selected {len(selected_anchor_requests)} adaptive HF anchors with diversity-aware infill."
+            )
+        return BatchInfillSelectionResult(
+            analysis_id=analysis_id,
+            requested_batch_size=batch_size,
+            selected_anchor_requests=selected_anchor_requests,
+            skipped_candidate_aoa_deg=sorted({round(value, 8) for value in skipped_aoa_deg}),
+            selection_notes=notes,
+        )
+
+    def _normalize_candidates(self, ranked_candidates: Sequence[Any]) -> list[dict[str, Any]]:
+        """Normalize supported candidate record types for infill selection."""
+        normalized: list[dict[str, Any]] = []
+        for source_rank, candidate in enumerate(ranked_candidates, start=1):
+            if hasattr(candidate, "candidate") and hasattr(candidate.candidate, "condition"):
+                aoa_deg = float(candidate.candidate.condition.aoa_deg)
+                total_score = float(getattr(candidate, "total_score"))
+                rationale = list(getattr(candidate, "rationale", []))
+                objective_labels = self._objective_labels_from_scores(
+                    uncertainty_score=float(getattr(candidate, "uncertainty_score", 0.0)),
+                    discrepancy_score=float(getattr(candidate, "estimated_discrepancy_score", 0.0)),
+                    regime_score=float(getattr(candidate, "regime_transition_score", 0.0)),
+                    constraint_score=float(getattr(candidate, "constraint_proximity_score", 0.0)),
+                )
+            elif isinstance(candidate, AdaptiveAnchorCandidate):
+                aoa_deg = float(candidate.aoa_deg)
+                total_score = float(candidate.total_score)
+                rationale = list(candidate.reasons)
+                objective_labels = self._objective_labels_from_scores(
+                    uncertainty_score=float(candidate.uncertainty_score),
+                    discrepancy_score=float(candidate.estimated_discrepancy_score),
+                    regime_score=float(candidate.regime_transition_score),
+                    constraint_score=float(candidate.constraint_score),
+                )
+            else:
+                continue
+
+            selection_reason = "batch_infill:" + "; ".join(rationale or ["adaptive_priority"])
+            normalized.append(
+                {
+                    "aoa_deg": aoa_deg,
+                    "total_score": total_score,
+                    "rationale": rationale,
+                    "objective_labels": objective_labels,
+                    "selection_reason": selection_reason,
+                    "source_policy_name": "batch_infill_selector",
+                    "source_rank": source_rank,
+                }
+            )
+
+        normalized.sort(
+            key=lambda item: (
+                -item["total_score"],
+                item["source_rank"],
+                abs(item["aoa_deg"]),
+                item["aoa_deg"],
+            )
+        )
+        return normalized
+
+    def _selection_utility(
+        self,
+        *,
+        candidate: dict[str, Any],
+        occupied_aoa_deg: Sequence[float],
+        selected_aoa_deg: Sequence[float],
+        seen_objective_labels: set[str],
+    ) -> tuple[float, float, float, float, int, float, float]:
+        """Return a deterministic utility tuple for greedy diverse infill selection."""
+        spacing_bonus = self._spacing_bonus(
+            aoa_deg=candidate["aoa_deg"],
+            occupied_aoa_deg=occupied_aoa_deg,
+            selected_aoa_deg=selected_aoa_deg,
+        )
+        objective_bonus = self._objective_diversity_bonus(
+            objective_labels=candidate["objective_labels"],
+            seen_objective_labels=seen_objective_labels,
+        )
+        utility = (
+            candidate["total_score"]
+            + self._config.spacing_bonus_weight * spacing_bonus
+            + self._config.objective_diversity_weight * objective_bonus
+        )
+        return (
+            utility,
+            candidate["total_score"],
+            objective_bonus,
+            spacing_bonus,
+            -candidate["source_rank"],
+            -abs(candidate["aoa_deg"]),
+            -candidate["aoa_deg"],
+        )
+
+    @staticmethod
+    def _objective_labels_from_scores(
+        *,
+        uncertainty_score: float,
+        discrepancy_score: float,
+        regime_score: float,
+        constraint_score: float,
+    ) -> list[str]:
+        """Derive dominant objective labels from the candidate score breakdown."""
+        components = {
+            "uncertainty": uncertainty_score,
+            "discrepancy": discrepancy_score,
+            "regime_transition": regime_score,
+            "constraint": constraint_score,
+        }
+        max_score = max(components.values(), default=0.0)
+        if max_score <= 0.0:
+            return ["overall"]
+        threshold = max_score * 0.6
+        return [label for label, value in components.items() if value >= threshold and value > 0.0]
+
+    def _spacing_bonus(
+        self,
+        *,
+        aoa_deg: float,
+        occupied_aoa_deg: Sequence[float],
+        selected_aoa_deg: Sequence[float],
+    ) -> float:
+        """Prefer candidates that improve AoA coverage away from current anchors."""
+        compared = [*occupied_aoa_deg, *selected_aoa_deg]
+        if not compared:
+            return 1.0
+        nearest_distance = min(abs(aoa_deg - occupied) for occupied in compared)
+        return min(nearest_distance / max(self._config.min_spacing_deg, 1e-6), 2.0)
+
+    @staticmethod
+    def _objective_diversity_bonus(
+        *,
+        objective_labels: Sequence[str],
+        seen_objective_labels: set[str],
+    ) -> float:
+        """Prefer candidates that add new objective coverage to the selected batch."""
+        if not objective_labels:
+            return 0.0
+        if not seen_objective_labels:
+            return 1.0
+        new_labels = [label for label in objective_labels if label not in seen_objective_labels]
+        return len(new_labels) / len(objective_labels)
+
+    @staticmethod
+    def _is_spacing_eligible(
+        *,
+        aoa_deg: float,
+        occupied_aoa_deg: Sequence[float],
+        selected_aoa_deg: Sequence[float],
+        min_spacing_deg: float,
+    ) -> bool:
+        """Return whether a candidate respects the requested spacing against anchors and current selections."""
+        compared = [*occupied_aoa_deg, *selected_aoa_deg]
+        return all(abs(aoa_deg - occupied) >= min_spacing_deg for occupied in compared)
+
 
 class HighFidelityRunner:
     """Execute initial HF anchor requests through a pluggable backend."""
@@ -189,6 +496,7 @@ class HighFidelityRunner:
         notes = list(selection_notes or [])
         pending_requests = list(selected_requests)
         collected_solver_runs: list[SolverRunMetadata] = []
+        collected_run_ids: set[str] = set()
         completed_results_by_key: dict[tuple[object, ...], HFAnchorResult] = {}
         failed_run_by_key: dict[tuple[object, ...], SolverRunMetadata] = {}
         attempt_count = 0
@@ -210,13 +518,37 @@ class HighFidelityRunner:
                     break
                 continue
 
-            collected_solver_runs.extend(solver_result.solver_runs)
-            succeeded_keys = {
-                self._anchor_key(anchor_result.anchor_request)
-                for anchor_result in solver_result.anchor_results
-            }
+            for solver_run in solver_result.solver_runs:
+                self._collect_solver_run(
+                    collected_solver_runs=collected_solver_runs,
+                    collected_run_ids=collected_run_ids,
+                    solver_run=solver_run,
+                )
+
+            succeeded_keys: set[tuple[object, ...]] = set()
             for anchor_result in solver_result.anchor_results:
-                completed_results_by_key[self._anchor_key(anchor_result.anchor_request)] = anchor_result
+                anchor_key = self._anchor_key(anchor_result.anchor_request)
+                if self._is_successful_anchor_result(anchor_result):
+                    succeeded_keys.add(anchor_key)
+                    completed_results_by_key[anchor_key] = anchor_result
+                    self._collect_solver_run(
+                        collected_solver_runs=collected_solver_runs,
+                        collected_run_ids=collected_run_ids,
+                        solver_run=anchor_result.run_metadata,
+                    )
+                    continue
+
+                failed_run = self._coerce_failed_anchor_run(anchor_result)
+                failed_run_by_key[anchor_key] = failed_run
+                self._record_error_message(
+                    error_messages,
+                    failed_run.error_message,
+                )
+                self._collect_solver_run(
+                    collected_solver_runs=collected_solver_runs,
+                    collected_run_ids=collected_run_ids,
+                    solver_run=failed_run,
+                )
 
             pending_key_set = {self._anchor_key(anchor_request) for anchor_request in pending_requests}
             for solver_run in solver_result.solver_runs:
@@ -339,6 +671,47 @@ class HighFidelityRunner:
             return
         if message not in error_messages:
             error_messages.append(message)
+
+    @staticmethod
+    def _is_successful_anchor_result(anchor_result: HFAnchorResult) -> bool:
+        """Return whether an anchor result is actually complete and usable."""
+        return (
+            anchor_result.run_metadata.status == SolverRunStatus.SUCCEEDED
+            and anchor_result.polar_point is not None
+        )
+
+    @staticmethod
+    def _coerce_failed_anchor_run(anchor_result: HFAnchorResult) -> SolverRunMetadata:
+        """Normalize an invalid or failed anchor result into failed run metadata."""
+        error_message = anchor_result.run_metadata.error_message
+        if not error_message:
+            if anchor_result.run_metadata.status == SolverRunStatus.SUCCEEDED:
+                error_message = "HF anchor result was missing a polar point."
+            else:
+                error_message = "HF anchor result failed."
+
+        condition = anchor_result.run_metadata.condition or anchor_result.anchor_request.condition
+        return anchor_result.run_metadata.model_copy(
+            update={
+                "status": SolverRunStatus.FAILED,
+                "condition": condition,
+                "iteration_index": anchor_result.anchor_request.iteration_index,
+                "error_message": error_message,
+            }
+        )
+
+    @staticmethod
+    def _collect_solver_run(
+        *,
+        collected_solver_runs: list[SolverRunMetadata],
+        collected_run_ids: set[str],
+        solver_run: SolverRunMetadata,
+    ) -> None:
+        """Append one solver run at most once so partial backend records are preserved."""
+        if solver_run.run_id in collected_run_ids:
+            return
+        collected_run_ids.add(solver_run.run_id)
+        collected_solver_runs.append(solver_run)
 
     def run_adaptive_anchors(
         self,

@@ -9,6 +9,7 @@ from cfd_agent.domain import (
     AnalysisRequest,
     AnchorPolicy,
     AoASweepRequest,
+    CoefficientThresholds,
     ExperimentStatus,
     Fidelity,
     FlightCondition,
@@ -20,7 +21,11 @@ from cfd_agent.orchestration import RequirementParseSource, build_default_orches
 from cfd_agent.storage import InMemoryAnalysisRepository
 
 
-def make_request() -> AnalysisRequest:
+def make_request(
+    *,
+    anchor_policy: AnchorPolicy | None = None,
+    verification_policy: VerificationThresholds | None = None,
+) -> AnalysisRequest:
     """Create a representative analysis request for orchestration tests."""
     return AnalysisRequest(
         geometry=AirfoilGeometryParameters(
@@ -33,8 +38,8 @@ def make_request() -> AnalysisRequest:
         aoa_sweep=AoASweepRequest(start_deg=-6.0, stop_deg=18.0, step_deg=1.0),
         lf_solver=SolverSpec(fidelity=Fidelity.LOW, adapter_name="mock-lf"),
         hf_solver=SolverSpec(fidelity=Fidelity.HIGH, adapter_name="mock-hf"),
-        anchor_policy=AnchorPolicy(design_aoa_deg=6.0),
-        verification_policy=VerificationThresholds(),
+        anchor_policy=anchor_policy or AnchorPolicy(design_aoa_deg=6.0),
+        verification_policy=verification_policy or VerificationThresholds(),
     )
 
 
@@ -60,9 +65,12 @@ class OrchestrationGraphIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(snapshot.low_fidelity_result)
         self.assertIsNotNone(snapshot.final_report)
         self.assertGreaterEqual(len(snapshot.high_fidelity_execution_reports), 1)
-        self.assertGreaterEqual(len(snapshot.trace), 8)
-        self.assertEqual(snapshot.trace[0].node_name, "parse_request")
+        self.assertGreaterEqual(len(snapshot.trace), 10)
+        self.assertEqual(snapshot.trace[0].node_name, "parse_spec")
         self.assertEqual(snapshot.trace[-1].node_name, "finalize_report")
+        self.assertIn("fit_vf_surrogate", [entry.node_name for entry in snapshot.trace])
+        self.assertIn("score_candidates", [entry.node_name for entry in snapshot.trace])
+        self.assertIn("choose_batch_infill", [entry.node_name for entry in snapshot.trace])
         self.assertIsNotNone(orchestrator.get_analysis(snapshot.analysis_id or ""))
         self.assertIsInstance(snapshot.model_dump(mode="json"), dict)
 
@@ -77,6 +85,41 @@ class OrchestrationGraphIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(snapshot.requirement_parsing)
         self.assertEqual(snapshot.requirement_parsing.source, RequirementParseSource.JSON_PROMPT)
         self.assertIsNotNone(snapshot.workflow_planning)
-        self.assertEqual(snapshot.workflow_planning.planned_nodes[0], "parse_request")
+        self.assertEqual(snapshot.workflow_planning.planned_nodes[0], "parse_spec")
         self.assertIsNotNone(snapshot.final_report)
         self.assertIn(snapshot.analysis_id or "", snapshot.final_report.markdown)
+
+    def test_run_analysis_can_loop_for_additional_hf_batches_until_verification_terminates(self) -> None:
+        """Adaptive orchestration should loop based on verification outcomes."""
+        repository = InMemoryAnalysisRepository()
+        orchestrator = build_default_orchestrator(repository=repository)
+        request = make_request(
+            anchor_policy=AnchorPolicy(
+                design_aoa_deg=6.0,
+                initial_anchor_count=5,
+                max_hf_points=9,
+            ),
+            verification_policy=VerificationThresholds(
+                max_iterations=3,
+                max_uncertainty_violation_fraction=0.0,
+                min_interval_coverage=0.0,
+                max_prediction_std=CoefficientThresholds(
+                    cl=1e-4,
+                    cd=1e-4,
+                    cm=1e-4,
+                ),
+            ),
+        )
+
+        snapshot = orchestrator.run_analysis(request)
+
+        trace_nodes = [entry.node_name for entry in snapshot.trace]
+        self.assertGreaterEqual(trace_nodes.count("run_hf"), 2)
+        self.assertGreaterEqual(trace_nodes.count("verify"), 2)
+        self.assertIsNotNone(snapshot.experiment_state)
+        self.assertIsNotNone(snapshot.experiment_state.verification_report)
+        self.assertNotEqual(
+            snapshot.experiment_state.verification_report.status,
+            VerificationStatus.NEEDS_MORE_HF,
+        )
+        self.assertGreaterEqual(snapshot.experiment_state.current_iteration, 1)

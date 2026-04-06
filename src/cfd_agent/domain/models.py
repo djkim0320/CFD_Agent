@@ -78,6 +78,14 @@ class VerificationStatus(StrEnum):
     FAIL = "fail"
 
 
+class OptimizationSense(StrEnum):
+    """Supported directions for surrogate objective terms."""
+
+    MAXIMIZE = "maximize"
+    MINIMIZE = "minimize"
+    TARGET = "target"
+
+
 class CoefficientName(StrEnum):
     """Aerodynamic coefficient names reused by constraints and reports."""
 
@@ -243,6 +251,35 @@ class ActiveCoefficientConstraint(BaseModel):
     weight: PositiveFloat = 1.0
 
 
+class SurrogateObjectiveTerm(BaseModel):
+    """One weighted objective term evaluated on corrected surrogate coefficients."""
+
+    model_config = MODEL_CONFIG
+
+    coefficient: CoefficientName
+    sense: OptimizationSense = OptimizationSense.MAXIMIZE
+    weight: PositiveFloat = 1.0
+    target_value: float | None = None
+
+    @model_validator(mode="after")
+    def validate_target_value(self) -> "SurrogateObjectiveTerm":
+        """Require a target value for target-seeking objective terms."""
+        if self.sense == OptimizationSense.TARGET and self.target_value is None:
+            msg = "target_value is required when sense='target'"
+            raise ValueError(msg)
+        return self
+
+
+class SurrogateOptimizationSpec(BaseModel):
+    """Optional surrogate-centric optimization configuration for one experiment."""
+
+    model_config = MODEL_CONFIG
+
+    objective_terms: list[SurrogateObjectiveTerm] = Field(default_factory=list)
+    require_feasible: bool = True
+    top_candidate_count: PositiveInt = 3
+
+
 class AdaptiveRefinementPolicy(BaseModel):
     """Configurable scoring weights and output limits for adaptive refinement."""
 
@@ -254,6 +291,7 @@ class AdaptiveRefinementPolicy(BaseModel):
     discrepancy_weight: NonNegativeFloat = 0.75
     regime_transition_weight: NonNegativeFloat = 0.5
     constraint_weight: NonNegativeFloat = 0.25
+    evaluation_cost_weight: NonNegativeFloat = 0.0
 
 
 class VerificationThresholds(BaseModel):
@@ -386,7 +424,17 @@ class HFAnchorRequest(BaseModel):
     analysis_id: str | None = None
     condition: FlightCondition
     iteration_index: NonNegativeInt = 0
+    selection_score: NonNegativeFloat = 0.0
+    selection_rationale: list[str] = Field(default_factory=list)
+    source_policy_name: str = Field(default="unspecified", min_length=1)
     selection_reason: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def normalize_selection_metadata(self) -> "HFAnchorRequest":
+        """Preserve backward compatibility while ensuring traceable selection metadata."""
+        if not self.selection_rationale:
+            self.selection_rationale = [self.selection_reason]
+        return self
 
 
 class HFAnchorResult(BaseModel):
@@ -460,6 +508,18 @@ class AdaptiveAnchorCandidate(BaseModel):
     reasons: list[str] = Field(default_factory=list)
 
 
+class VerificationRegion(BaseModel):
+    """Typed suspicious or recommended AoA region emitted by verification."""
+
+    model_config = MODEL_CONFIG
+
+    aoa_deg: float = Field(ge=-90.0, le=90.0)
+    region_kind: str = Field(min_length=1)
+    severity: NonNegativeFloat = 0.0
+    reasons: list[str] = Field(default_factory=list)
+    recommended_for_hf: bool = False
+
+
 class VerificationReport(BaseModel):
     """Verification outcome for one experiment iteration or final result."""
 
@@ -477,11 +537,50 @@ class VerificationReport(BaseModel):
     holdout_error_ok: bool | None = None
     holdout_evaluated_count: NonNegativeInt = 0
     uncertainty_violation_aoa_deg: list[float] = Field(default_factory=list)
+    suspicious_regions: list[VerificationRegion] = Field(default_factory=list)
+    recommended_candidate_regions: list[VerificationRegion] = Field(default_factory=list)
     refinement_budget_remaining: NonNegativeInt = 0
     failed_checks: list[str] = Field(default_factory=list)
     recommended_next_anchor_aoa_deg: list[float] = Field(default_factory=list)
     candidate_scores: list[AdaptiveAnchorCandidate] = Field(default_factory=list)
     summary: str | None = None
+
+
+class SurrogateOptimizationCandidate(BaseModel):
+    """One corrected-surrogate candidate evaluated for design optimization."""
+
+    model_config = MODEL_CONFIG
+
+    aoa_deg: float = Field(ge=-90.0, le=90.0)
+    coefficients: AerodynamicCoefficients
+    uncertainty: AerodynamicCoefficientUncertainty
+    objective_value: float
+    feasible: bool = True
+    violated_constraints: list[str] = Field(default_factory=list)
+    objective_breakdown: list[str] = Field(default_factory=list)
+
+
+class SurrogateOptimizationIteration(BaseModel):
+    """Optimization summary for one corrected-surrogate iteration."""
+
+    model_config = MODEL_CONFIG
+
+    iteration_index: NonNegativeInt = 0
+    model_name: str = Field(min_length=1)
+    evaluated_candidate_count: NonNegativeInt = 0
+    feasible_candidate_count: NonNegativeInt = 0
+    incumbent: SurrogateOptimizationCandidate | None = None
+    top_candidates: list[SurrogateOptimizationCandidate] = Field(default_factory=list)
+    summary: str | None = None
+
+
+class SurrogateOptimizationResult(BaseModel):
+    """History of surrogate-centric optimization across refinement iterations."""
+
+    model_config = MODEL_CONFIG
+
+    history: list[SurrogateOptimizationIteration] = Field(default_factory=list)
+    incumbent: SurrogateOptimizationCandidate | None = None
 
 
 class AnalysisRequest(BaseModel):
@@ -496,6 +595,7 @@ class AnalysisRequest(BaseModel):
     hf_solver: SolverSpec
     anchor_policy: AnchorPolicy = Field(default_factory=AnchorPolicy)
     verification_policy: VerificationThresholds = Field(default_factory=VerificationThresholds)
+    optimization: SurrogateOptimizationSpec | None = None
 
     @model_validator(mode="after")
     def validate_solver_roles(self) -> "AnalysisRequest":
@@ -546,6 +646,7 @@ class ExperimentResult(BaseModel):
     low_fidelity_polar: PolarCurve | None = None
     high_fidelity_anchor_results: list[HFAnchorResult] = Field(default_factory=list)
     corrected_polar: CorrectedPolarCurve | None = None
+    optimization_result: SurrogateOptimizationResult | None = None
     verification_report: VerificationReport | None = None
     report: ExperimentReportArtifact | None = None
     completed_at: datetime | None = None
@@ -579,6 +680,7 @@ class ExperimentState(BaseModel):
     high_fidelity_anchor_requests: list[HFAnchorRequest] = Field(default_factory=list)
     high_fidelity_anchor_results: list[HFAnchorResult] = Field(default_factory=list)
     corrected_polar: CorrectedPolarCurve | None = None
+    optimization_result: SurrogateOptimizationResult | None = None
     verification_report: VerificationReport | None = None
     report: ExperimentReportArtifact | None = None
     result: ExperimentResult | None = None

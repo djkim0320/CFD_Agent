@@ -11,6 +11,7 @@ from cfd_agent.domain import (
     AerodynamicCoefficientUncertainty,
     AerodynamicCoefficients,
     CoefficientThresholds,
+    FlightCondition,
     HFAnchorRequest,
 )
 
@@ -56,7 +57,40 @@ class AdaptiveAnchorScoringConfig(BaseModel):
     discrepancy_weight: NonNegativeFloat = 0.75
     regime_weight: NonNegativeFloat = 0.5
     constraint_proximity_weight: NonNegativeFloat = 0.25
+    evaluation_cost_weight: NonNegativeFloat = 0.0
     active_constraint_aoa_deg: list[float] = Field(default_factory=list)
+
+
+class CandidatePoint(BaseModel):
+    """One HF-evaluable candidate with explainable scoring inputs."""
+
+    model_config = MODEL_CONFIG
+
+    condition: FlightCondition
+    predictive_uncertainty: AerodynamicCoefficientUncertainty | None = None
+    estimated_discrepancy: AerodynamicCoefficients | None = None
+    regime_transition_importance: NonNegativeFloat = 0.0
+    constraint_proximity: NonNegativeFloat = 0.0
+    normalized_evaluation_cost: float = Field(default=0.0, ge=0.0, le=1.0)
+    rationale_inputs: list[str] = Field(default_factory=list)
+
+
+class AnchorSelectionDecision(BaseModel):
+    """Ranked fidelity decision with transparent score components and rationale."""
+
+    model_config = MODEL_CONFIG
+
+    candidate: CandidatePoint
+    rank: PositiveInt | None = None
+    selected: bool = False
+    total_score: NonNegativeFloat
+    uncertainty_score: NonNegativeFloat = 0.0
+    estimated_discrepancy_score: NonNegativeFloat = 0.0
+    regime_transition_score: NonNegativeFloat = 0.0
+    constraint_proximity_score: NonNegativeFloat = 0.0
+    evaluation_cost_penalty: NonNegativeFloat = 0.0
+    rationale: list[str] = Field(default_factory=list)
+    rationale_summary: str = Field(default="baseline adaptive priority", min_length=1)
 
 
 class AdaptiveAnchorCandidateScore(BaseModel):

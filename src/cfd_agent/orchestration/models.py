@@ -15,11 +15,16 @@ from cfd_agent.domain import (
     ExperimentState,
     HFAnchorRequest,
     HFAnchorResult,
+    SurrogateOptimizationResult,
     VerificationReport,
 )
-from cfd_agent.high_fidelity.models import HighFidelityExecutionReport, InitialAnchorSelectionResult
+from cfd_agent.high_fidelity.models import (
+    BatchInfillSelectionResult,
+    HighFidelityExecutionReport,
+    InitialAnchorSelectionResult,
+)
 from cfd_agent.low_fidelity.models import LowFidelitySweepResult
-from cfd_agent.verification.models import AdaptiveRefinementResult
+from cfd_agent.verification.models import AdaptiveRefinementResult, AnchorSelectionDecision
 
 
 MODEL_CONFIG = ConfigDict(extra="forbid")
@@ -130,8 +135,12 @@ class ExperimentWorkflowSnapshot(BaseModel):
     requirement_parsing: RequirementParsingResult | None = None
     workflow_planning: WorkflowPlanningResult | None = None
     experiment_state: ExperimentState | None = None
+    fidelity_ladder: dict[str, object] = Field(default_factory=dict)
     low_fidelity_result: LowFidelitySweepResult | None = None
     initial_anchor_selection: InitialAnchorSelectionResult | None = None
+    optimization_result: SurrogateOptimizationResult | None = None
+    ranked_candidate_decisions: list[AnchorSelectionDecision] = Field(default_factory=list)
+    batch_infill_selection: BatchInfillSelectionResult | None = None
     pending_anchor_requests: list[HFAnchorRequest] = Field(default_factory=list)
     high_fidelity_execution_reports: list[HighFidelityExecutionReport] = Field(default_factory=list)
     correction_model_metadata: dict[str, object] = Field(default_factory=dict)
@@ -159,8 +168,12 @@ class OrchestrationGraphState(BaseModel):
     parsed_requirement: RequirementParsingResult | None = None
     workflow_plan: WorkflowPlanningResult | None = None
     experiment_state: ExperimentState
+    fidelity_ladder: dict[str, object] = Field(default_factory=dict)
     low_fidelity_result: LowFidelitySweepResult | None = None
     initial_hf_selection: InitialAnchorSelectionResult | None = None
+    optimization_result: SurrogateOptimizationResult | None = None
+    ranked_candidate_decisions: list[AnchorSelectionDecision] = Field(default_factory=list)
+    batch_infill_selection: BatchInfillSelectionResult | None = None
     pending_hf_anchor_requests: list[HFAnchorRequest] = Field(default_factory=list)
     high_fidelity_execution_reports: list[HighFidelityExecutionReport] = Field(default_factory=list)
     high_fidelity_anchor_results: list[HFAnchorResult] = Field(default_factory=list)
@@ -170,5 +183,6 @@ class OrchestrationGraphState(BaseModel):
     adaptive_refinement: AdaptiveRefinementResult | None = None
     report_draft: ExperimentReportArtifact | None = None
     final_result: ExperimentResult | None = None
-    current_node: str = "parse_request"
+    trace: list[WorkflowTraceEntry] = Field(default_factory=list)
+    current_node: str = "parse_spec"
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

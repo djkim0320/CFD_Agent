@@ -67,8 +67,8 @@ class ScaffoldSmokeTests(unittest.TestCase):
         state = orchestrator.submit_analysis(make_request())
 
         self.assertEqual(state.status, ExperimentStatus.PLANNED)
-        self.assertEqual(state.current_stage, "parse_request")
-        self.assertGreaterEqual(len(state.planned_stages), 8)
+        self.assertEqual(state.current_stage, "parse_spec")
+        self.assertGreaterEqual(len(state.planned_stages), 10)
         self.assertEqual(state.request.geometry.name, "naca0012")
         self.assertIsNotNone(orchestrator.get_analysis(state.analysis_id))
 

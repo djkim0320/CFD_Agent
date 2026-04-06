@@ -125,9 +125,45 @@ class SubprocessHighFidelityExecutionBackend(HighFidelityExecutionBackend, ABC):
             duration_seconds=duration,
         )
         if completed.returncode != 0:
-            msg = f"subprocess backend exited with status {completed.returncode}"
+            msg = self._build_subprocess_error_message(
+                executable=command.executable,
+                return_code=completed.returncode,
+                stdout=completed.stdout,
+                stderr=completed.stderr,
+            )
             raise RuntimeError(msg)
         return output
+
+    @staticmethod
+    def _build_subprocess_error_message(
+        *,
+        executable: str,
+        return_code: int,
+        stdout: str,
+        stderr: str,
+    ) -> str:
+        """Build a compact, actionable subprocess failure message."""
+        message_parts = [
+            f"subprocess backend failed: executable={executable}",
+            f"return_code={return_code}",
+        ]
+        stderr_summary = SubprocessHighFidelityExecutionBackend._summarize_process_text(stderr)
+        stdout_summary = SubprocessHighFidelityExecutionBackend._summarize_process_text(stdout)
+        if stderr_summary:
+            message_parts.append(f"stderr={stderr_summary}")
+        if stdout_summary:
+            message_parts.append(f"stdout={stdout_summary}")
+        return ", ".join(message_parts)
+
+    @staticmethod
+    def _summarize_process_text(text: str, *, limit: int = 200) -> str:
+        """Return one compact line of process output, truncated for readability."""
+        compact = " ".join(text.split())
+        if not compact:
+            return ""
+        if len(compact) <= limit:
+            return compact
+        return compact[: limit - 3] + "..."
 
     @abstractmethod
     def build_command(

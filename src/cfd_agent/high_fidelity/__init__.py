@@ -9,22 +9,30 @@ from cfd_agent.high_fidelity.backends import (
     build_high_fidelity_execution_backend,
 )
 from cfd_agent.high_fidelity.models import (
+    BatchInfillSelectionConfig,
+    BatchInfillSelectionResult,
     HighFidelityExecutionConfig,
     HighFidelityExecutionReport,
     InitialAnchorSelectionResult,
 )
 from cfd_agent.high_fidelity.service import (
+    BatchInfillSelector,
     HighFidelityRunner,
+    InitialAnchorPolicy,
     InitialHighFidelityAnchorSelector,
 )
 from cfd_agent.high_fidelity.workflow import HighFidelityWorkflow
 
 __all__ = [
     "HighFidelityExecutionBackend",
+    "BatchInfillSelectionConfig",
+    "BatchInfillSelectionResult",
+    "BatchInfillSelector",
     "HighFidelityExecutionConfig",
     "HighFidelityExecutionReport",
     "HighFidelityRunner",
     "HighFidelityWorkflow",
+    "InitialAnchorPolicy",
     "InitialAnchorSelectionResult",
     "InitialHighFidelityAnchorSelector",
     "LocalHighFidelityExecutionBackend",
